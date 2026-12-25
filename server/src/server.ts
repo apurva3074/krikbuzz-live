@@ -1,9 +1,11 @@
+// Must be the first import: validates configuration and fails fast if invalid.
+import { env } from "./config/env.js";
 import express from "express";
 import helmet from "helmet";
 
 const app = express();
 
-const PORT = process.env.PORT || 4000;
+const PORT = env.PORT;
 
 // Middleware
 app.use(helmet());
