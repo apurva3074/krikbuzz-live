@@ -3,3 +3,7 @@
 This folder contains the technical documentation,
 architecture decisions, API specifications, and
 development notes for Krikbuzz Live.
+
+## Contents
+
+- [Authentication & Authorization](authentication.md) — API, admin promotion CLI, known limitations.

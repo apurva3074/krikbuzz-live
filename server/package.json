@@ -14,7 +14,9 @@
     "test:watch": "vitest --project unit",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
-    "db:deploy:test": "tsx tests/support/deploy-test-db.ts"
+    "db:deploy:test": "tsx tests/support/deploy-test-db.ts",
+    "admin:promote": "node dist/scripts/promote-admin.js",
+    "admin:promote:dev": "tsx src/scripts/promote-admin.ts"
   },
   "dependencies": {
     "@prisma/client": "^6.19.3",

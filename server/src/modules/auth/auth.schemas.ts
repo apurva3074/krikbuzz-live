@@ -15,8 +15,10 @@ const nameField = z
 /**
  * Trimmed and lower-cased BEFORE the format check, so " A@B.com " is stored
  * as "a@b.com" and case variants cannot create duplicate accounts.
+ * Exported so other entry points (e.g. the admin:promote CLI) normalise
+ * emails exactly like signup and login.
  */
-const emailField = z
+export const emailField = z
   .string({ error: "Email is required" })
   .trim()
   .toLowerCase()
