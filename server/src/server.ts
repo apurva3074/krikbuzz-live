@@ -3,6 +3,7 @@ import { env } from "./config/env.js";
 import { createApp } from "./app.js";
 import { initPasswordHashing } from "./lib/password.js";
 import { prisma } from "./lib/prisma.js";
+import { createFeedManager } from "./modules/realtime/realtime.feed.js";
 import { startBallNotificationListenerFromEnv } from "./modules/realtime/realtime.listener.js";
 import { startSimulatorLeadership } from "./modules/simulator/simulator.leadership.js";
 import { createSimulatorOrchestrator } from "./modules/simulator/simulator.orchestrator.js";
@@ -20,9 +21,10 @@ try {
   // Initialises the login dummy hash BEFORE the server accepts requests.
   const server = await startServer({ initPasswordHashing, createApp, port: env.PORT });
 
+  const repository = createSimulatorRepository(prisma);
   // The demo match runs only while this process holds simulator leadership.
   const orchestrator = createSimulatorOrchestrator({
-    repository: createSimulatorRepository(prisma),
+    repository,
     random: Math.random,
   });
   // Never throws: without a usable DIRECT_DATABASE_URL it logs an error and
@@ -32,17 +34,19 @@ try {
     onLeader: (signal) => orchestrator.run(signal),
   });
 
+  // Per-match feeds on this instance: they read deliveries from PostgreSQL
+  // when notified and serve subscribers (the WebSocket gateway, later).
+  const feeds = createFeedManager({ store: repository });
   // Every instance listens for ball notifications on its own connection,
   // independently of leadership. Never throws and never blocks startup: it
   // retries in the background, and without a usable DIRECT_DATABASE_URL it
   // logs an error and returns null.
   const listener = startBallNotificationListenerFromEnv({
     directDatabaseUrl: env.DIRECT_DATABASE_URL,
-    // The per-match feed (a later module) will load and broadcast deliveries
-    // from these notifications; until then they are validated and dropped.
-    onNotification: () => {},
-    onConnected: ({ reconnect }) => {
-      if (reconnect) console.log("[realtime-listener] reconnected: active matches will need catch-up");
+    onNotification: (notification) => feeds.onNotification(notification),
+    onConnected: (event) => {
+      if (event.reconnect) console.log("[realtime-listener] reconnected: catching up active feeds");
+      feeds.onListenerConnected(event);
     },
   });
   void listener?.ready.then((ready) => {
@@ -58,7 +62,9 @@ try {
     setTimeout(() => process.exit(1), 10_000).unref();
     // Stop listening and release leadership first (each bounded: at most
     // ~5 s), then close the HTTP server and the database pool.
-    void Promise.allSettled([listener?.stop(), leadership?.stop()])
+    // Feeds stop after the listener, so no notification reaches a stopped feed.
+    const stopRealtime = (listener?.stop() ?? Promise.resolve()).then(() => feeds.stop());
+    void Promise.allSettled([stopRealtime, leadership?.stop()])
       .finally(() => {
         server.close(() => {
           prisma.$disconnect().finally(() => process.exit(0));
