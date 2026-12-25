@@ -4,38 +4,14 @@ import {
   type Leadership,
   type LeadershipTiming,
   type OnLeader,
-  resolveDirectDatabaseUrl,
   SIMULATOR_LOCK_KEY,
   startLeadership,
   startSimulatorLeadership,
 } from "../../src/modules/simulator/simulator.leadership.js";
-import { assertSafeTestDatabase, readEnvFile } from "../support/test-db-guard.js";
+import { directTestUrl } from "../support/direct-test-url.js";
 
-/**
- * Advisory-lock leadership against the dedicated TEST database only.
- *
- * The direct (non-pooled) URL comes from DIRECT_DATABASE_URL in .env.test.
- * If that is not set, it is derived from the guarded test DATABASE_URL by
- * removing Neon's "-pooler" host suffix (test-only; production never derives
- * it). Either way the test-database guard is applied before connecting.
- */
+/** Advisory-lock leadership against the dedicated TEST database only. */
 vi.setConfig({ testTimeout: 60_000 });
-
-const devEnv = readEnvFile(new URL("../../.env", import.meta.url));
-
-function directTestUrl(): string {
-  const configured = process.env.DIRECT_DATABASE_URL;
-  let url = configured !== undefined && configured !== "" ? configured : undefined;
-  if (url === undefined) {
-    const pooled = new URL(process.env.DATABASE_URL!);
-    pooled.hostname = pooled.hostname.replace("-pooler", "");
-    url = pooled.toString();
-  }
-  assertSafeTestDatabase(url, [devEnv.DATABASE_URL, devEnv.DIRECT_DATABASE_URL]);
-  const resolved = resolveDirectDatabaseUrl(url);
-  if (!resolved.ok) throw new Error(`Test direct URL unusable: ${resolved.reason}`);
-  return resolved.url;
-}
 
 const DIRECT_URL = directTestUrl();
 /** Production timing, except quieter: tests use their own lock keys. */

@@ -4,6 +4,8 @@ import { createApp } from "./app.js";
 import { initPasswordHashing } from "./lib/password.js";
 import { prisma } from "./lib/prisma.js";
 import { startSimulatorLeadership } from "./modules/simulator/simulator.leadership.js";
+import { createSimulatorOrchestrator } from "./modules/simulator/simulator.orchestrator.js";
+import { createSimulatorRepository } from "./modules/simulator/simulator.repository.js";
 import { startServer } from "./startServer.js";
 
 /** Error class and code only (e.g. "Error (EADDRINUSE)"); never messages or values. */
@@ -13,27 +15,20 @@ function describeStartupError(error: unknown): string {
   return `${error.name}${typeof code === "string" ? ` (${code})` : ""}`;
 }
 
-/**
- * Leader work placeholder: the ball loop arrives in a later module. Until
- * then the leader only holds the lock until its signal aborts.
- */
-function holdLeadershipUntilAborted(signal: AbortSignal): Promise<void> {
-  console.log("[simulator] leader: no simulator work is implemented yet");
-  return new Promise((resolve) => {
-    if (signal.aborted) return resolve();
-    signal.addEventListener("abort", () => resolve(), { once: true });
-  });
-}
-
 try {
   // Initialises the login dummy hash BEFORE the server accepts requests.
   const server = await startServer({ initPasswordHashing, createApp, port: env.PORT });
 
+  // The demo match runs only while this process holds simulator leadership.
+  const orchestrator = createSimulatorOrchestrator({
+    repository: createSimulatorRepository(prisma),
+    random: Math.random,
+  });
   // Never throws: without a usable DIRECT_DATABASE_URL it logs an error and
   // returns null, and the HTTP server keeps running.
   const leadership = startSimulatorLeadership({
     directDatabaseUrl: env.DIRECT_DATABASE_URL,
-    onLeader: holdLeadershipUntilAborted,
+    onLeader: (signal) => orchestrator.run(signal),
   });
 
   let shuttingDown = false;

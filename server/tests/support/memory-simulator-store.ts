@@ -1,0 +1,91 @@
+import type { Delivery, InningsState } from "../../src/modules/scoring/scoring.types.js";
+import { DEMO_INNINGS_CONFIG } from "../../src/modules/simulator/simulator.config.js";
+import { SimulatorRepositoryError } from "../../src/modules/simulator/simulator.errors.js";
+import { openingInningsState } from "../../src/modules/simulator/simulator.innings.js";
+import { toBallCreateData, toMatchStateUpdateData } from "../../src/modules/simulator/simulator.mappers.js";
+import type { SimulatorStore } from "../../src/modules/simulator/simulator.orchestrator.js";
+import type { PersistDeliveryParams, RecoverySnapshot } from "../../src/modules/simulator/simulator.repository.js";
+
+/**
+ * In-memory stand-in for the simulator repository with the same contract:
+ * compare-and-update on lastSeq (STALE_STATE / MATCH_STATE_NOT_FOUND),
+ * DUPLICATE_SEQUENCE, MATCH_ALREADY_EXISTS, Ball history without state
+ * (MATCH_STATE_NOT_FOUND on snapshot) and the real mappers' write checks.
+ * Data is copied in and out, like a database.
+ */
+export class MemorySimulatorStore implements SimulatorStore {
+  matchExists = false;
+  status: "UPCOMING" | "LIVE" | "COMPLETED" = "UPCOMING";
+  state: InningsState | null = null;
+  balls: Delivery[] = [];
+  readonly calls = { snapshot: 0, create: 0, persist: 0, persistSucceeded: 0, status: 0 };
+  /** Runs before each persist; may delay, throw, or change the store. */
+  beforePersist: ((params: PersistDeliveryParams) => Promise<void> | void) | null = null;
+  /** Runs after a persist was applied, before it returns; may throw (ambiguous commit). */
+  afterPersist: ((params: PersistDeliveryParams) => Promise<void> | void) | null = null;
+  beforeSnapshot: (() => Promise<void> | void) | null = null;
+  /** Runs before a match is created; may delay or throw. */
+  beforeCreate: (() => Promise<void> | void) | null = null;
+
+  /** Seeds the store with a history and its state, as if previously persisted. */
+  seed(state: InningsState, deliveries: readonly Delivery[]): this {
+    this.matchExists = true;
+    this.state = structuredClone(state);
+    this.balls = structuredClone([...deliveries]);
+    return this;
+  }
+
+  async loadRecoverySnapshot(matchId: string): Promise<RecoverySnapshot | null> {
+    this.calls.snapshot += 1;
+    await this.beforeSnapshot?.();
+    const balls = this.balls.filter((b) => b.matchId === matchId).sort((a, b) => a.seq - b.seq);
+    if (this.state === null) {
+      if (balls.length === 0) return null;
+      throw new SimulatorRepositoryError("MATCH_STATE_NOT_FOUND", `Match ${matchId} has ${balls.length} Ball rows but no MatchState`);
+    }
+    return structuredClone({ persisted: { state: this.state, config: { ...DEMO_INNINGS_CONFIG } }, deliveries: balls });
+  }
+
+  async createMatchWithState(params: { matchId: string; name: string }): Promise<InningsState> {
+    this.calls.create += 1;
+    await this.beforeCreate?.();
+    if (this.matchExists) throw new SimulatorRepositoryError("MATCH_ALREADY_EXISTS", `Match ${params.matchId} already exists`);
+    const opening = openingInningsState({ matchId: params.matchId, loopNo: 1, innings: 1, lastSeq: 0, target: null });
+    this.matchExists = true;
+    this.state = structuredClone(opening);
+    return opening;
+  }
+
+  async updateMatchStatus(matchId: string, status: "UPCOMING" | "LIVE" | "COMPLETED"): Promise<void> {
+    this.calls.status += 1;
+    if (!this.matchExists) throw new SimulatorRepositoryError("MATCH_NOT_FOUND", `Match ${matchId} does not exist`);
+    this.status = status;
+  }
+
+  async persistDelivery(params: PersistDeliveryParams): Promise<{ lastSeq: number }> {
+    this.calls.persist += 1;
+    await this.beforePersist?.(params);
+    this.apply(params);
+    await this.afterPersist?.(params);
+    this.calls.persistSucceeded += 1;
+    return { lastSeq: params.delivery.seq };
+  }
+
+  /** The repository's checks and atomic write, without hooks (also used by test "other writers"). */
+  apply({ matchId, expectedLastSeq, delivery, nextState }: PersistDeliveryParams): void {
+    if (delivery.seq !== expectedLastSeq + 1 || nextState.lastSeq !== delivery.seq) {
+      throw new SimulatorRepositoryError("INVALID_PERSIST_REQUEST", "inconsistent persist request");
+    }
+    toMatchStateUpdateData(nextState, DEMO_INNINGS_CONFIG);
+    toBallCreateData(delivery);
+    if (this.state === null) throw new SimulatorRepositoryError("MATCH_STATE_NOT_FOUND", `Match ${matchId} has no MatchState`);
+    if (this.state.lastSeq !== expectedLastSeq) {
+      throw new SimulatorRepositoryError("STALE_STATE", "stale", { actualLastSeq: this.state.lastSeq });
+    }
+    if (this.balls.some((b) => b.seq === delivery.seq)) {
+      throw new SimulatorRepositoryError("DUPLICATE_SEQUENCE", `Ball ${matchId}#${delivery.seq} already exists`);
+    }
+    this.state = structuredClone(nextState);
+    this.balls.push(structuredClone(delivery));
+  }
+}

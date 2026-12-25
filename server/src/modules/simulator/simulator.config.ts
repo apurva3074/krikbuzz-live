@@ -11,6 +11,11 @@ export const DEMO_INNINGS_CONFIG: Readonly<InningsConfig> = Object.freeze({
   maxWickets: 10,
 });
 
+/** Id of the single continuously simulated demo match. */
+export const DEMO_MATCH_ID = "demo";
+/** Display name used when the demo match is first created. */
+export const DEMO_MATCH_NAME = "Krikbuzz Live Demo Match";
+
 /**
  * Default top-level outcome weights, per 1000 deliveries, loosely modelled
  * on T20 cricket: about 33% dots, 10% fours, 4.5% sixes, 6% legal-ball
