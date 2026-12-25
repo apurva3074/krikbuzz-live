@@ -3,6 +3,7 @@ import { env } from "./config/env.js";
 import { createApp } from "./app.js";
 import { initPasswordHashing } from "./lib/password.js";
 import { prisma } from "./lib/prisma.js";
+import { startBallNotificationListenerFromEnv } from "./modules/realtime/realtime.listener.js";
 import { startSimulatorLeadership } from "./modules/simulator/simulator.leadership.js";
 import { createSimulatorOrchestrator } from "./modules/simulator/simulator.orchestrator.js";
 import { createSimulatorRepository } from "./modules/simulator/simulator.repository.js";
@@ -31,6 +32,23 @@ try {
     onLeader: (signal) => orchestrator.run(signal),
   });
 
+  // Every instance listens for ball notifications on its own connection,
+  // independently of leadership. Never throws and never blocks startup: it
+  // retries in the background, and without a usable DIRECT_DATABASE_URL it
+  // logs an error and returns null.
+  const listener = startBallNotificationListenerFromEnv({
+    directDatabaseUrl: env.DIRECT_DATABASE_URL,
+    // The per-match feed (a later module) will load and broadcast deliveries
+    // from these notifications; until then they are validated and dropped.
+    onNotification: () => {},
+    onConnected: ({ reconnect }) => {
+      if (reconnect) console.log("[realtime-listener] reconnected: active matches will need catch-up");
+    },
+  });
+  void listener?.ready.then((ready) => {
+    if (ready) console.log("[realtime-listener] ready");
+  });
+
   let shuttingDown = false;
   const shutdown = (signal: NodeJS.Signals): void => {
     if (shuttingDown) return;
@@ -38,9 +56,9 @@ try {
     console.log(`${signal} received, shutting down`);
     // Force exit if connections do not drain in time.
     setTimeout(() => process.exit(1), 10_000).unref();
-    // Release leadership first (bounded: at most ~5 s for leader work).
-    void (leadership?.stop() ?? Promise.resolve())
-      .catch(() => {})
+    // Stop listening and release leadership first (each bounded: at most
+    // ~5 s), then close the HTTP server and the database pool.
+    void Promise.allSettled([listener?.stop(), leadership?.stop()])
       .finally(() => {
         server.close(() => {
           prisma.$disconnect().finally(() => process.exit(0));
