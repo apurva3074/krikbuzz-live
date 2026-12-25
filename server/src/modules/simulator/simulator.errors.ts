@@ -22,3 +22,25 @@ export class DeliveryGeneratorError extends Error {
     this.code = code;
   }
 }
+
+/** Why a persisted record or an innings transition was rejected. */
+export type SimulatorStateErrorCode =
+  | "INVALID_RECORD"
+  | "UNSUPPORTED_DISMISSAL"
+  | "UNSUPPORTED_EXTRA_TYPE"
+  | "INVALID_OPENING_STATE"
+  | "INVALID_TRANSITION";
+
+/**
+ * Thrown by the pure persistence mappers and innings transition helpers.
+ * When the scoring engine rejected the state, its `ScoringError` is `cause`.
+ */
+export class SimulatorStateError extends Error {
+  readonly code: SimulatorStateErrorCode;
+
+  constructor(code: SimulatorStateErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "SimulatorStateError";
+    this.code = code;
+  }
+}

@@ -1,4 +1,15 @@
+import type { InningsConfig } from "../scoring/scoring.types.js";
 import type { InningsRoster, OutcomeWeights } from "./simulator.types.js";
+
+/**
+ * The innings limits of the demo match (T20: 20 overs, 10 wickets). Every
+ * persisted MatchState must carry exactly this config; recovery checks it.
+ * 10 wickets is the most the 11-player demo roster allows.
+ */
+export const DEMO_INNINGS_CONFIG: Readonly<InningsConfig> = Object.freeze({
+  maxLegalBalls: 120,
+  maxWickets: 10,
+});
 
 /**
  * Default top-level outcome weights, per 1000 deliveries, loosely modelled

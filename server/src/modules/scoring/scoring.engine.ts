@@ -195,10 +195,38 @@ function validateOpenInnings(state: InningsState, config: InningsConfig): void {
  * A completed innings must have ended for a supported reason. Crease checks
  * are deliberately skipped: the last dismissed batter may remain there.
  */
-function validateCompletedInnings(state: InningsState, config: InningsConfig): void {
+function validateEndConditionMet(state: InningsState, config: InningsConfig): void {
   if (!inningsEndsAt(state.runs, state.wickets, state.legalBalls, state, config)) {
     throw invalidState("the innings is marked completed but meets no end condition");
   }
+}
+
+/**
+ * Validates an innings state on its own, exactly as `applyDelivery` does
+ * before it looks at a delivery: the config, the structural checks, then the
+ * open- or completed-innings checks that match `state.isCompleted`. Throws
+ * `ScoringError` (`INVALID_CONFIG` or `INVALID_STATE`); never mutates.
+ */
+export function validateInningsState(state: InningsState, config: InningsConfig): void {
+  validateConfig(config);
+  validateState(state, config);
+  if (state.isCompleted) {
+    validateEndConditionMet(state, config);
+  } else {
+    validateOpenInnings(state, config);
+  }
+}
+
+/**
+ * Validates a finished innings: everything `validateInningsState` checks,
+ * and the state must be marked completed. Throws `ScoringError`
+ * (`INVALID_CONFIG` or `INVALID_STATE`); never mutates.
+ */
+export function validateCompletedInnings(state: InningsState, config: InningsConfig): void {
+  validateConfig(config);
+  validateState(state, config);
+  if (!state.isCompleted) throw invalidState("the innings is not marked completed");
+  validateEndConditionMet(state, config);
 }
 
 /** Is the delivery for this innings, in order, at the right over and crease? */
@@ -399,7 +427,7 @@ export function applyDelivery(
   validateConfig(config);
   validateState(state, config);
   if (state.isCompleted) {
-    validateCompletedInnings(state, config);
+    validateEndConditionMet(state, config);
     throw new ScoringError("INNINGS_COMPLETED", "The innings is already completed");
   }
   validateOpenInnings(state, config);
