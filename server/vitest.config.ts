@@ -7,7 +7,15 @@ const testEnv = existsSync(testEnvPath) ? parse(readFileSync(testEnvPath)) : {};
 
 // Unit tests must never reach a database. They get an unroutable placeholder
 // so that any accidental database access fails fast instead of hitting dev.
-const UNIT_DATABASE_URL = "postgresql://unit:unit@127.0.0.1:1/no_database_in_unit_tests";
+// Their configuration is fixed here (never read from .env or .env.test), and
+// the JWT secret is a public, test-only value.
+const UNIT_ENV = {
+  NODE_ENV: "test",
+  DATABASE_URL: "postgresql://unit:unit@127.0.0.1:1/no_database_in_unit_tests",
+  JWT_SECRET: "unit-tests-only-not-a-real-secret-0123456789",
+  JWT_EXPIRES_IN: "1h",
+  BCRYPT_ROUNDS: "10",
+};
 
 export default defineConfig({
   test: {
@@ -17,7 +25,7 @@ export default defineConfig({
         test: {
           name: "unit",
           include: ["tests/unit/**/*.test.ts"],
-          env: { ...testEnv, NODE_ENV: "test", DATABASE_URL: UNIT_DATABASE_URL },
+          env: UNIT_ENV,
         },
       },
       {

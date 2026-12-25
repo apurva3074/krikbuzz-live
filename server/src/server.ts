@@ -1,24 +1,20 @@
 // Must be the first import: validates configuration and fails fast if invalid.
 import { env } from "./config/env.js";
-import express from "express";
-import helmet from "helmet";
+import { createApp } from "./app.js";
+import { prisma } from "./lib/prisma.js";
 
-const app = express();
+const server = createApp().listen(env.PORT, () => {
+  console.log(`Server running on port ${env.PORT}`);
+});
 
-const PORT = env.PORT;
-
-// Middleware
-app.use(helmet());
-app.use(express.json());
-
-// Health API
-app.get("/api/health", (_req, res) => {
-  res.status(200).json({
-    status: "ok",
+function shutdown(signal: NodeJS.Signals): void {
+  console.log(`${signal} received, shutting down`);
+  // Force exit if connections do not drain in time.
+  setTimeout(() => process.exit(1), 10_000).unref();
+  server.close(() => {
+    prisma.$disconnect().finally(() => process.exit(0));
   });
-});
+}
 
-// Start server
-app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

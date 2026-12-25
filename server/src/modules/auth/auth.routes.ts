@@ -1,0 +1,10 @@
+import { Router } from "express";
+import { validateBody } from "../../middleware/validate.js";
+import * as authController from "./auth.controller.js";
+import { signupSchema } from "./auth.schemas.js";
+
+// TODO(security): add brute-force / rate limiting to auth routes before
+// deployment (deliberately deferred in Module 02).
+export const authRouter = Router();
+
+authRouter.post("/signup", validateBody(signupSchema), authController.signup);

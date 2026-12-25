@@ -13,7 +13,8 @@
     "test:integration": "vitest run --project integration",
     "test:watch": "vitest --project unit",
     "db:generate": "prisma generate",
-    "db:migrate": "prisma migrate dev"
+    "db:migrate": "prisma migrate dev",
+    "db:deploy:test": "tsx tests/support/deploy-test-db.ts"
   },
   "dependencies": {
     "@prisma/client": "^6.19.3",
