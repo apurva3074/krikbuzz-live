@@ -1,9 +1,9 @@
 import { AppError } from "../../errors/AppError.js";
 import { Prisma, UserRole } from "../../generated/prisma/client.js";
-import { hashPassword } from "../../lib/password.js";
+import { signAccessToken } from "../../lib/jwt.js";
+import { hashPassword, verifyPassword } from "../../lib/password.js";
 import { prisma } from "../../lib/prisma.js";
-import type { SignupInput } from "./auth.schemas.js";
-import { issueAccessToken } from "./auth.token.js";
+import type { LoginInput, SignupInput } from "./auth.schemas.js";
 import type { AuthResponse, PublicUser } from "./auth.types.js";
 
 /** Columns selected for any user returned to a client. */
@@ -28,6 +28,12 @@ export function toPublicUser(user: PublicUser): PublicUser {
     role: user.role,
     createdAt: user.createdAt,
   };
+}
+
+/** The `{ token, user }` body shared by signup and login. */
+function buildAuthResponse(user: PublicUser): AuthResponse {
+  const publicUser = toPublicUser(user);
+  return { token: signAccessToken(publicUser.id), user: publicUser };
 }
 
 function isUniqueConstraintViolation(error: unknown, field: string): boolean {
@@ -69,6 +75,30 @@ export async function signup(input: SignupInput): Promise<AuthResponse> {
     throw error;
   }
 
-  const user = toPublicUser(created);
-  return { token: issueAccessToken(user), user };
+  return buildAuthResponse(created);
+}
+
+/**
+ * Authenticates by email and password.
+ *
+ * - This is the only query in the application that reads `passwordHash`
+ *   (explicitly selected; it is omitted from User results by default).
+ * - Unknown email and wrong password produce the identical 401 response, and
+ *   both perform one bcrypt comparison (against a dummy hash when there is
+ *   no user), so neither the body nor the timing reveals whether an email
+ *   is registered.
+ */
+export async function login(input: LoginInput): Promise<AuthResponse> {
+  const user = await prisma.user.findUnique({
+    where: { email: input.email },
+    select: { ...publicUserSelect, passwordHash: true },
+  });
+
+  const passwordMatches = await verifyPassword(input.password, user?.passwordHash ?? null);
+
+  if (!user || !passwordMatches) {
+    throw new AppError(401, "INVALID_CREDENTIALS", "Invalid email or password");
+  }
+
+  return buildAuthResponse(user);
 }

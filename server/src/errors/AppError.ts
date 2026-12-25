@@ -8,6 +8,7 @@ export type ErrorCode =
   | "PAYLOAD_TOO_LARGE"
   | "BAD_REQUEST"
   | "EMAIL_IN_USE"
+  | "INVALID_CREDENTIALS"
   | "NOT_FOUND"
   | "INTERNAL_ERROR";
 

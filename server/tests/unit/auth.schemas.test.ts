@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { signupSchema } from "../../src/modules/auth/auth.schemas.js";
+import { loginSchema, signupSchema } from "../../src/modules/auth/auth.schemas.js";
 
 const valid = { name: "Apurva", email: "apurva@example.com", password: "StrongPassword123" };
 
@@ -112,5 +112,53 @@ describe("signupSchema", () => {
   it("rejects a non-object body", () => {
     expect(signupSchema.safeParse(null).success).toBe(false);
     expect(signupSchema.safeParse([valid]).success).toBe(false);
+  });
+});
+
+describe("loginSchema", () => {
+  const validLogin = { email: "apurva@example.com", password: "StrongPassword123" };
+
+  it("accepts a valid body and strips unknown fields", () => {
+    expect(loginSchema.parse({ ...validLogin, role: "ADMIN", name: "x" })).toEqual(validLogin);
+  });
+
+  it("trims and lower-cases the email", () => {
+    expect(loginSchema.parse({ ...validLogin, email: "  Apurva@Example.COM " }).email).toBe(
+      "apurva@example.com",
+    );
+  });
+
+  it("does not trim the password", () => {
+    expect(loginSchema.parse({ ...validLogin, password: "  pass word  " }).password).toBe(
+      "  pass word  ",
+    );
+  });
+
+  it("applies no minimum length or strength rules beyond non-empty", () => {
+    expect(loginSchema.safeParse({ ...validLogin, password: "x" }).success).toBe(true);
+    expect(loginSchema.safeParse({ ...validLogin, password: " " }).success).toBe(true);
+  });
+
+  it("accepts 72 UTF-8 bytes and rejects 73", () => {
+    expect(loginSchema.safeParse({ ...validLogin, password: PASSWORD_72_BYTES }).success).toBe(true);
+    expect(loginSchema.safeParse({ ...validLogin, password: PASSWORD_73_BYTES }).success).toBe(false);
+  });
+
+  it.each([
+    ["email missing", { password: "x" }, "email"],
+    ["email invalid", { email: "nope", password: "x" }, "email"],
+    ["email not a string", { email: 1, password: "x" }, "email"],
+    ["password missing", { email: "a@b.co" }, "password"],
+    ["password empty", { email: "a@b.co", password: "" }, "password"],
+    ["password not a string", { email: "a@b.co", password: 123 }, "password"],
+  ])("rejects: %s", (_label, input, field) => {
+    const result = loginSchema.safeParse(input);
+    expect(result.success).toBe(false);
+    expect(result.error!.issues.map((i) => i.path[0])).toContain(field);
+  });
+
+  it("rejects a non-object body", () => {
+    expect(loginSchema.safeParse(undefined).success).toBe(false);
+    expect(loginSchema.safeParse("email=a@b.co").success).toBe(false);
   });
 });

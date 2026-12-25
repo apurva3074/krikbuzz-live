@@ -48,3 +48,21 @@ export const signupSchema = z.object({
 });
 
 export type SignupInput = z.infer<typeof signupSchema>;
+
+/**
+ * POST /api/auth/login body. Same email normalisation as signup so lookups
+ * match stored addresses. The password is not trimmed and has no strength
+ * rules (it only needs to match); the 72-byte cap mirrors signup, since no
+ * longer password can exist.
+ */
+export const loginSchema = z.object({
+  email: emailField,
+  password: z
+    .string({ error: "Password is required" })
+    .min(1, { error: "Password is required" })
+    .refine((value) => Buffer.byteLength(value, "utf8") <= PASSWORD_MAX_BYTES, {
+      error: `Password must be at most ${PASSWORD_MAX_BYTES} bytes when UTF-8 encoded`,
+    }),
+});
+
+export type LoginInput = z.infer<typeof loginSchema>;

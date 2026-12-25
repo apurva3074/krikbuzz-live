@@ -1,6 +1,7 @@
 import request from "supertest";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "../../src/app.js";
+import { verifyAccessToken } from "../../src/lib/jwt.js";
 import { verifyPassword } from "../../src/lib/password.js";
 import { prisma, resetDatabase } from "../support/db.js";
 
@@ -30,13 +31,15 @@ afterAll(async () => {
 });
 
 describe("POST /api/auth/signup — success", () => {
-  it("1. returns 201 with { token, user }", async () => {
+  it("1. returns 201 with { token, user } where token is a valid JWT for the new user", async () => {
     const res = await request(app).post(SIGNUP).send(valid);
 
     expect(res.status).toBe(201);
     expect(Object.keys(res.body).sort()).toEqual(["token", "user"]);
-    // TEMPORARY (Task 02.4): no JWT issued yet. Task 02.5 asserts a real token.
-    expect(res.body.token).toBeNull();
+    expect(typeof res.body.token).toBe("string");
+    const claims = verifyAccessToken(res.body.token);
+    expect(claims.sub).toBe(res.body.user.id);
+    expect(claims.exp - claims.iat).toBe(3600);
   });
 
   it("2. returns a user with exactly the five public fields", async () => {
