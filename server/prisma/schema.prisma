@@ -1,0 +1,165 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
+// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  FAN
+  ADMIN
+}
+
+enum MatchStatus {
+  LIVE
+  COMPLETED
+  UPCOMING
+}
+
+enum DismissalType {
+  BOWLED
+  CAUGHT
+  LBW
+  RUN_OUT
+  STUMPED
+  HIT_WICKET
+  RETIRED_HURT
+  OTHER
+}
+
+enum PredictionBucket {
+  RUNS_0_5
+  RUNS_6_10
+  RUNS_11_PLUS
+}
+
+enum ExtraType {
+  WIDE
+  NO_BALL
+  BYE
+  LEG_BYE
+  PENALTY
+}
+
+model User {
+  id        String   @id @default(uuid())
+  name      String
+  email     String   @unique
+  password  String
+  role      UserRole @default(FAN)
+
+  predictions Prediction[]
+  chatMessages ChatMessage[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Match {
+  id        String      @id
+  name      String
+  status    MatchStatus @default(UPCOMING)
+
+  balls     Ball[]
+  predictions Prediction[]
+  chatMessages ChatMessage[]
+  commentaries Commentary[]
+
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+}
+
+model Ball {
+  id            String         @id @default(uuid())
+  seq           Int
+  loopNo        Int
+  innings       Int
+  over          Int
+  ballInOver    Int
+
+  batterRuns    Int            @default(0)
+  extraRuns     Int            @default(0)
+  totalRuns     Int            @default(0)
+
+  isWicket      Boolean        @default(false)
+  isLegal       Boolean        @default(true)
+  dismissalType DismissalType?
+  extraType ExtraType?
+
+  createdAt     DateTime       @default(now())
+
+  matchId       String
+  match         Match          @relation(fields: [matchId], references: [id])
+
+  commentary Commentary?
+
+  @@unique([matchId, seq])
+  @@index([matchId, innings, loopNo, over])
+}
+
+model Prediction {
+  id        String           @id @default(uuid())
+
+  userId    String
+  matchId   String
+
+  loopNo    Int
+  innings   Int
+  over      Int
+
+  bucket    PredictionBucket
+  points    Int              @default(0)
+
+  createdAt DateTime         @default(now())
+
+  user      User             @relation(fields: [userId], references: [id])
+  match     Match            @relation(fields: [matchId], references: [id])
+
+  @@unique([userId, matchId, loopNo, innings, over])
+  @@index([matchId, loopNo, innings, over])
+  @@index([userId])
+}
+
+model ChatMessage {
+  id          String   @id @default(uuid())
+
+  text        String
+
+  userId      String
+  matchId     String
+
+  isModerated Boolean  @default(false)
+  isApproved  Boolean  @default(false)
+
+  createdAt   DateTime @default(now())
+
+  user        User     @relation(fields: [userId], references: [id])
+  match       Match    @relation(fields: [matchId], references: [id])
+
+  @@index([matchId, createdAt])
+  @@index([userId, createdAt])
+}
+
+model Commentary {
+  id        String   @id @default(uuid())
+  text      String
+
+  matchId   String
+  ballSeq   Int
+
+  createdAt DateTime @default(now())
+
+  match     Match    @relation(fields: [matchId], references: [id])
+  ball      Ball     @relation(fields: [matchId, ballSeq], references: [matchId, seq])
+
+  @@unique([matchId, ballSeq])
+}
