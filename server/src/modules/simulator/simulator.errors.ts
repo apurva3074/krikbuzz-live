@@ -44,3 +44,41 @@ export class SimulatorStateError extends Error {
     this.code = code;
   }
 }
+
+/** Why the simulator repository could not read or write a match. */
+export type SimulatorRepositoryErrorCode =
+  /** createMatchWithState: the Match (or its MatchState) already exists. */
+  | "MATCH_ALREADY_EXISTS"
+  /** updateMatchStatus: no Match with this id. */
+  | "MATCH_NOT_FOUND"
+  /** persistDelivery: no MatchState row for the match. */
+  | "MATCH_STATE_NOT_FOUND"
+  /** persistDelivery: MatchState.lastSeq is not the expected one (see actualLastSeq). */
+  | "STALE_STATE"
+  /** persistDelivery: a Ball with this (matchId, seq) already exists. */
+  | "DUPLICATE_SEQUENCE"
+  /** persistDelivery: the delivery, next state and expected seq disagree. */
+  | "INVALID_PERSIST_REQUEST"
+  /** Any other database failure (constraint, trigger, timeout, connection); see cause. */
+  | "DATABASE_ERROR";
+
+/**
+ * Thrown by the simulator repository. Nothing is retried inside the
+ * repository; whether to reload, retry or stop is the caller's decision.
+ */
+export class SimulatorRepositoryError extends Error {
+  readonly code: SimulatorRepositoryErrorCode;
+  /** For STALE_STATE: the lastSeq actually stored. */
+  readonly actualLastSeq?: number;
+
+  constructor(
+    code: SimulatorRepositoryErrorCode,
+    message: string,
+    options?: { cause?: unknown; actualLastSeq?: number },
+  ) {
+    super(message, options?.cause === undefined ? undefined : { cause: options.cause });
+    this.name = "SimulatorRepositoryError";
+    this.code = code;
+    if (options?.actualLastSeq !== undefined) this.actualLastSeq = options.actualLastSeq;
+  }
+}
