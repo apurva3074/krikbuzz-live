@@ -4,6 +4,7 @@ import { createApp } from "./app.js";
 import { initPasswordHashing } from "./lib/password.js";
 import { prisma } from "./lib/prisma.js";
 import { createFeedManager } from "./modules/realtime/realtime.feed.js";
+import { attachRealtimeGateway } from "./modules/realtime/realtime.gateway.js";
 import { startBallNotificationListenerFromEnv } from "./modules/realtime/realtime.listener.js";
 import { startSimulatorLeadership } from "./modules/simulator/simulator.leadership.js";
 import { createSimulatorOrchestrator } from "./modules/simulator/simulator.orchestrator.js";
@@ -53,6 +54,15 @@ try {
     if (ready) console.log("[realtime-listener] ready");
   });
 
+  // WebSocket upgrades on the same HTTP server (/ws). Refused with 503 while
+  // live notifications are unavailable (no listener, or reconnecting).
+  const gateway = attachRealtimeGateway({
+    server,
+    feeds,
+    isLiveAvailable: () => listener?.isListening ?? false,
+    allowedOrigins: env.WS_ALLOWED_ORIGINS,
+  });
+
   let shuttingDown = false;
   const shutdown = (signal: NodeJS.Signals): void => {
     if (shuttingDown) return;
@@ -60,10 +70,16 @@ try {
     console.log(`${signal} received, shutting down`);
     // Force exit if connections do not drain in time.
     setTimeout(() => process.exit(1), 10_000).unref();
-    // Stop listening and release leadership first (each bounded: at most
-    // ~5 s), then close the HTTP server and the database pool.
-    // Feeds stop after the listener, so no notification reaches a stopped feed.
-    const stopRealtime = (listener?.stop() ?? Promise.resolve()).then(() => feeds.stop());
+    // 1. The gateway refuses new upgrades and closes every client with 1001
+    //    (unsubscribing it), so no socket keeps server.close() waiting.
+    // 2. Stop listening and release leadership (each bounded: at most ~5 s);
+    //    feeds stop after the listener, so no notification reaches a stopped feed.
+    // 3. Close the HTTP server and the database pool.
+    const stopRealtime = gateway
+      .close()
+      .catch(() => {})
+      .then(() => listener?.stop())
+      .then(() => feeds.stop());
     void Promise.allSettled([stopRealtime, leadership?.stop()])
       .finally(() => {
         server.close(() => {

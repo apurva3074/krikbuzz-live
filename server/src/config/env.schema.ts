@@ -10,6 +10,16 @@ import { z } from "zod";
  * logs when validation fails.
  */
 
+/** scheme://host[:port] with nothing else (what a browser sends as Origin). */
+function isExactOrigin(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (url.protocol === "http:" || url.protocol === "https:") && url.origin === value;
+  } catch {
+    return false;
+  }
+}
+
 /** dotenv yields "" for `KEY=`; treat that as "not set" so defaults apply. */
 const optional = <T extends z.ZodType>(schema: T) =>
   z.preprocess((value) => (value === "" ? undefined : value), schema);
@@ -52,6 +62,26 @@ export const envSchema = z.object({
   // leadership module checks it and, if it is missing or pooled, logs an
   // error and skips leadership while the HTTP server keeps running.
   DIRECT_DATABASE_URL: optional(z.string().optional()),
+
+  // Comma-separated browser origins allowed to open the WebSocket (e.g.
+  // "https://app.example.com,https://www.example.com"). Unset = any origin;
+  // production must set it (see docs/realtime.md). Each entry must be an
+  // exact origin: scheme://host[:port], no path.
+  WS_ALLOWED_ORIGINS: optional(
+    z
+      .string()
+      .transform((value) =>
+        value
+          .split(",")
+          .map((origin) => origin.trim())
+          .filter((origin) => origin.length > 0),
+      )
+      .refine((origins) => origins.length > 0, { error: "must list at least one origin" })
+      .refine((origins) => origins.every(isExactOrigin), {
+        error: "must be comma-separated origins such as https://app.example.com",
+      })
+      .optional(),
+  ),
 
   JWT_SECRET: z
     .string({ error: "is required" })

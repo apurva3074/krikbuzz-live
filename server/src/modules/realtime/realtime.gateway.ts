@@ -1,0 +1,476 @@
+/**
+ * WebSocket gateway for live matches: `/ws?matchId=<id>[&since=<seq>]`.
+ * See docs/realtime.md for the client-facing protocol.
+ *
+ * Per connection:
+ *   1. HTTP upgrade: path, query, Origin, live availability and connection
+ *      limits are checked BEFORE upgrading (plain HTTP 4xx/5xx otherwise).
+ *   2. The first message must be `{"type":"auth","token":"<JWT>"}` within
+ *      `authTimeoutMs`. It is verified with the shared
+ *      authenticateAccessTokenWithExpiry() (no duplicate JWT or user logic);
+ *      only FAN users may subscribe.
+ *   3. Then the connection subscribes to the MatchFeed, which alone decides
+ *      what is sent and in which order (`ready`/`resumed`/`ball`). The gateway
+ *      is only the SubscriberSink transport adapter; it adds no queue.
+ *   4. It closes at token expiry, on a missed heartbeat pong, on transport
+ *      backpressure, or when the feed ends the subscription.
+ */
+import type { IncomingMessage, Server } from "node:http";
+import type { Duplex } from "node:stream";
+import { type RawData, WebSocket, WebSocketServer } from "ws";
+import { z } from "zod";
+import { AppError } from "../../errors/AppError.js";
+import { authenticateAccessTokenWithExpiry } from "../../lib/authenticateAccessToken.js";
+import type { AuthUser } from "../auth/auth.types.js";
+import { INT4_MAX } from "../simulator/simulator.innings.js";
+import type { FeedManager, SubscriberCloseReason, SubscriberSink, Subscription } from "./realtime.feed.js";
+
+export const WS_PATH = "/ws";
+export const MAX_MATCH_ID_LENGTH = 64;
+export const MAX_INCOMING_MESSAGE_BYTES = 4_096;
+
+/** WebSocket close codes the server sends (docs/realtime.md). */
+export const CLOSE_CODES = {
+  /** Server shutting down. */
+  GOING_AWAY: 1001,
+  /** Server-side failure (database unavailable, send failed, internal error). */
+  INTERNAL_ERROR: 1011,
+  /** Client too slow (backpressure); reconnect with since = last seq applied. */
+  TRY_AGAIN_LATER: 1013,
+  /** Malformed, binary, unexpected or repeated client message. */
+  BAD_MESSAGE: 4400,
+  /** Invalid or expired token, or the token expired during the connection. */
+  UNAUTHENTICATED: 4401,
+  /** Authenticated, but not a FAN. */
+  FORBIDDEN: 4403,
+  /** The match does not exist. */
+  MATCH_NOT_FOUND: 4404,
+  /** No authentication message within the timeout. */
+  AUTH_TIMEOUT: 4408,
+  /** `since` is ahead of the match's persisted history. */
+  INVALID_CURSOR: 4409,
+} as const;
+
+/** How each feed-initiated close is reported to the client. */
+const FEED_CLOSE: Record<SubscriberCloseReason, { code: number; reason: string }> = {
+  match_not_found: { code: CLOSE_CODES.MATCH_NOT_FOUND, reason: "match not found" },
+  invalid_cursor: { code: CLOSE_CODES.INVALID_CURSOR, reason: "since is ahead of the match history" },
+  slow_consumer: { code: CLOSE_CODES.TRY_AGAIN_LATER, reason: "too slow" },
+  send_failed: { code: CLOSE_CODES.INTERNAL_ERROR, reason: "send failed" },
+  unavailable: { code: CLOSE_CODES.INTERNAL_ERROR, reason: "temporarily unavailable" },
+  shutdown: { code: CLOSE_CODES.GOING_AWAY, reason: "server shutting down" },
+};
+
+export interface GatewayLimits {
+  /** Open WebSocket connections (authenticated or not), including upgrades in progress. */
+  maxConnections: number;
+  /** Connections that have not authenticated yet (counted within maxConnections). */
+  maxUnauthenticated: number;
+  /** Time allowed for the authentication message (and its verification). */
+  authTimeoutMs: number;
+  /** Ping interval; a client that has not answered the previous ping is terminated. */
+  heartbeatIntervalMs: number;
+  /** Close with 1013 once socket.bufferedAmount exceeds this. */
+  maxBufferedBytes: number;
+  /** After sending a close frame, terminate if the close handshake has not completed. */
+  closeHandshakeTimeoutMs: number;
+}
+
+export const DEFAULT_GATEWAY_LIMITS: Readonly<GatewayLimits> = Object.freeze({
+  maxConnections: 1_000,
+  maxUnauthenticated: 100,
+  authTimeoutMs: 5_000,
+  heartbeatIntervalMs: 30_000,
+  maxBufferedBytes: 1_024 * 1_024,
+  closeHandshakeTimeoutMs: 5_000,
+});
+
+export type AuthenticateFn = (token: string) => Promise<{ user: AuthUser; expiresAt: Date }>;
+
+export interface GatewayOptions {
+  /** The application's HTTP server (upgrades are handled on it). */
+  server: Server;
+  feeds: Pick<FeedManager, "subscribe">;
+  /** True while live notifications are being received (e.g. listener.isListening). */
+  isLiveAvailable: () => boolean;
+  /** Browser origins allowed to connect; undefined allows any (production must configure it). */
+  allowedOrigins?: readonly string[] | undefined;
+  limits?: Partial<GatewayLimits>;
+  /** Defaults to the shared authenticateAccessTokenWithExpiry. */
+  authenticate?: AuthenticateFn;
+  /**
+   * Testing seam: awaited after an upgrade passed every check and before its
+   * handshake completes, so tests can hold an upgrade in flight. Unset in
+   * production (the handshake then completes synchronously).
+   */
+  upgradeGate?: (request: IncomingMessage) => Promise<void>;
+  log?: (message: string) => void;
+}
+
+export interface GatewayStats {
+  connections: number;
+  /** Accepted upgrades whose handshake has not completed yet. */
+  pendingUpgrades: number;
+  unauthenticated: number;
+  subscribed: number;
+  /** Timers owned by connections (auth, expiry, heartbeat, close handshake). */
+  timers: number;
+}
+
+export interface Gateway {
+  stats(): GatewayStats;
+  /** Rejects new upgrades, closes every connection with 1001 and waits for them. Idempotent. */
+  close(): Promise<void>;
+}
+
+export type ParsedConnectParams = { ok: true; matchId: string; since: number | null } | { ok: false; reason: string };
+
+/** Validates `/ws` query parameters. `token` (or anything else) is ignored. */
+export function parseConnectParams(url: URL): ParsedConnectParams {
+  const matchIds = url.searchParams.getAll("matchId");
+  if (matchIds.length !== 1) return { ok: false, reason: "matchId is required exactly once" };
+  const matchId = matchIds[0]!;
+  if (matchId.length === 0 || matchId.length > MAX_MATCH_ID_LENGTH) {
+    return { ok: false, reason: `matchId must be 1 to ${MAX_MATCH_ID_LENGTH} characters` };
+  }
+  const sinces = url.searchParams.getAll("since");
+  if (sinces.length === 0) return { ok: true, matchId, since: null };
+  if (sinces.length > 1) return { ok: false, reason: "since may be given once" };
+  const raw = sinces[0]!;
+  if (!/^(0|[1-9][0-9]*)$/.test(raw)) return { ok: false, reason: `since must be an integer from 0 to ${INT4_MAX}` };
+  const since = Number(raw);
+  if (!Number.isSafeInteger(since) || since > INT4_MAX) {
+    return { ok: false, reason: `since must be an integer from 0 to ${INT4_MAX}` };
+  }
+  return { ok: true, matchId, since };
+}
+
+const authMessageSchema = z.strictObject({
+  type: z.literal("auth"),
+  token: z.string().min(1).max(MAX_INCOMING_MESSAGE_BYTES),
+});
+
+const STATUS_TEXT: Record<number, string> = {
+  400: "Bad Request",
+  403: "Forbidden",
+  404: "Not Found",
+  503: "Service Unavailable",
+};
+
+/** Answers a refused upgrade with a plain HTTP response, then closes the socket. */
+function refuseUpgrade(socket: Duplex, status: number): void {
+  if (socket.destroyed) return;
+  const text = STATUS_TEXT[status] ?? "Error";
+  socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(text)}\r\n\r\n${text}`);
+}
+
+/** The largest setTimeout delay Node accepts (~24.8 days). */
+const MAX_TIMER_MS = 2_147_483_647;
+
+export function attachRealtimeGateway(options: GatewayOptions): Gateway {
+  const limits: GatewayLimits = { ...DEFAULT_GATEWAY_LIMITS, ...options.limits };
+  const authenticate = options.authenticate ?? authenticateAccessTokenWithExpiry;
+  const log = (message: string) => (options.log ?? console.log)(`[ws] ${message}`);
+  const allowedOrigins = options.allowedOrigins === undefined ? null : new Set(options.allowedOrigins);
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_INCOMING_MESSAGE_BYTES, clientTracking: false });
+
+  const connections = new Set<Connection>();
+  /** Upgrades that passed every check but whose handshake has not completed. */
+  const pendingUpgrades = new Map<Duplex, Promise<void>>();
+  let unauthenticated = 0;
+  let timers = 0;
+  let closing = false;
+  let closePromise: Promise<void> | null = null;
+
+  /** A timer counted in stats, so leaks are visible. */
+  function startTimer(callback: () => void, ms: number, repeat = false): () => void {
+    timers += 1;
+    let active = true;
+    const handle = repeat ? setInterval(callback, ms) : setTimeout(() => {
+      if (active) {
+        active = false;
+        timers -= 1;
+      }
+      callback();
+    }, ms);
+    return () => {
+      if (!active) return;
+      active = false;
+      timers -= 1;
+      if (repeat) clearInterval(handle);
+      else clearTimeout(handle);
+    };
+  }
+
+  class Connection implements SubscriberSink {
+    private state: "authenticating" | "verifying" | "subscribed" | "closing" | "closed" = "authenticating";
+    private subscription: Subscription | null = null;
+    private alive = true;
+    private stopAuthTimer: (() => void) | null;
+    private stopExpiryTimer: (() => void) | null = null;
+    private stopHeartbeat: () => void;
+    private stopCloseTimer: (() => void) | null = null;
+    private counted = true; // counted in `unauthenticated`
+    private resolveClosed!: () => void;
+    readonly closed = new Promise<void>((resolve) => {
+      this.resolveClosed = resolve;
+    });
+
+    constructor(
+      private readonly ws: WebSocket,
+      private readonly matchId: string,
+      private readonly since: number | null,
+    ) {
+      unauthenticated += 1;
+      ws.on("message", (data, isBinary) => this.onMessage(data, isBinary));
+      ws.on("pong", () => {
+        this.alive = true;
+      });
+      ws.on("close", () => this.cleanup());
+      ws.on("error", (error) => {
+        log(`connection error: ${error.name}`);
+        this.cleanup();
+        ws.terminate();
+      });
+      this.stopAuthTimer = startTimer(() => this.closeWith(CLOSE_CODES.AUTH_TIMEOUT, "authentication timeout"), limits.authTimeoutMs);
+      this.stopHeartbeat = startTimer(() => this.heartbeat(), limits.heartbeatIntervalMs, true);
+    }
+
+    get isSubscribed(): boolean {
+      return this.state === "subscribed";
+    }
+
+    private heartbeat(): void {
+      if (!this.alive) {
+        log("heartbeat missed: terminating the connection");
+        this.cleanup();
+        this.ws.terminate();
+        return;
+      }
+      this.alive = false;
+      try {
+        this.ws.ping();
+      } catch {
+        // The close/error handlers clean up.
+      }
+    }
+
+    private onMessage(data: RawData, isBinary: boolean): void {
+      if (this.state !== "authenticating") {
+        // One auth message only, and clients send nothing after it.
+        if (this.state === "verifying" || this.state === "subscribed") {
+          this.closeWith(CLOSE_CODES.BAD_MESSAGE, "unexpected message");
+        }
+        return;
+      }
+      if (isBinary) return this.closeWith(CLOSE_CODES.BAD_MESSAGE, "binary messages are not accepted");
+      let json: unknown;
+      try {
+        json = JSON.parse(data.toString());
+      } catch {
+        return this.closeWith(CLOSE_CODES.BAD_MESSAGE, "malformed JSON");
+      }
+      const parsed = authMessageSchema.safeParse(json);
+      if (!parsed.success) return this.closeWith(CLOSE_CODES.BAD_MESSAGE, "the first message must be an auth message");
+      this.state = "verifying";
+      void this.authenticateAndSubscribe(parsed.data.token);
+    }
+
+    private async authenticateAndSubscribe(token: string): Promise<void> {
+      let result: { user: AuthUser; expiresAt: Date };
+      try {
+        result = await authenticate(token);
+      } catch (error) {
+        if (error instanceof AppError && error.status === 401) {
+          return this.closeWith(CLOSE_CODES.UNAUTHENTICATED, "invalid or expired token");
+        }
+        log(`authentication failed: ${error instanceof Error ? error.name : "unknown error"}`);
+        return this.closeWith(CLOSE_CODES.INTERNAL_ERROR, "authentication unavailable");
+      }
+      if (this.state !== "verifying") return; // closed meanwhile (e.g. auth timeout)
+      if (result.user.role !== "FAN") return this.closeWith(CLOSE_CODES.FORBIDDEN, "fans only");
+      const remainingMs = result.expiresAt.getTime() - Date.now();
+      if (remainingMs <= 0) return this.closeWith(CLOSE_CODES.UNAUTHENTICATED, "token expired");
+
+      this.stopAuthTimer?.();
+      this.stopAuthTimer = null;
+      this.uncount();
+      this.state = "subscribed";
+      this.stopExpiryTimer = startTimer(
+        () => this.closeWith(CLOSE_CODES.UNAUTHENTICATED, "token expired"),
+        Math.min(remainingMs, MAX_TIMER_MS),
+      );
+      this.subscription = options.feeds.subscribe({ matchId: this.matchId, since: this.since, sink: this });
+    }
+
+    /** SubscriberSink: resolves once ws has written the frame to the socket. */
+    send(data: string): Promise<void> {
+      if (this.state !== "subscribed" || this.ws.readyState !== WebSocket.OPEN) {
+        return Promise.reject(new Error("connection is not open"));
+      }
+      if (this.ws.bufferedAmount > limits.maxBufferedBytes) {
+        this.closeWith(CLOSE_CODES.TRY_AGAIN_LATER, "too slow");
+        return Promise.reject(new Error("backpressure"));
+      }
+      return new Promise<void>((resolve, reject) => {
+        this.ws.send(data, (error) => {
+          if (error) return reject(error);
+          resolve();
+        });
+        if (this.ws.bufferedAmount > limits.maxBufferedBytes) this.closeWith(CLOSE_CODES.TRY_AGAIN_LATER, "too slow");
+      });
+    }
+
+    /** SubscriberSink: the feed ended the subscription. */
+    close(reason: SubscriberCloseReason): void {
+      const { code, reason: text } = FEED_CLOSE[reason];
+      this.closeWith(code, text);
+    }
+
+    /** Sends a close frame once; terminates if the handshake does not finish in time. */
+    closeWith(code: number, reason: string): void {
+      if (this.state === "closing" || this.state === "closed") return;
+      this.state = "closing";
+      this.release();
+      try {
+        this.ws.close(code, reason);
+      } catch {
+        this.ws.terminate();
+      }
+      this.stopCloseTimer = startTimer(() => this.ws.terminate(), limits.closeHandshakeTimeoutMs);
+    }
+
+    /** Stops timers and the subscription (idempotent); runs again fully on close. */
+    private release(): void {
+      this.stopAuthTimer?.();
+      this.stopAuthTimer = null;
+      this.stopExpiryTimer?.();
+      this.stopExpiryTimer = null;
+      this.uncount();
+      const subscription = this.subscription;
+      this.subscription = null;
+      subscription?.unsubscribe();
+    }
+
+    private uncount(): void {
+      if (!this.counted) return;
+      this.counted = false;
+      unauthenticated -= 1;
+    }
+
+    /** Runs once, on close, error or termination. */
+    cleanup(): void {
+      if (this.state === "closed") return;
+      this.state = "closed";
+      this.release();
+      this.stopHeartbeat();
+      this.stopCloseTimer?.();
+      this.stopCloseTimer = null;
+      connections.delete(this);
+      this.resolveClosed();
+    }
+  }
+
+  function onUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
+    socket.on("error", () => socket.destroy());
+    if (closing) return refuseUpgrade(socket, 503);
+
+    let url: URL;
+    try {
+      url = new URL(request.url ?? "/", "http://localhost");
+    } catch {
+      return refuseUpgrade(socket, 400);
+    }
+    if (url.pathname !== WS_PATH) return refuseUpgrade(socket, 404);
+    const params = parseConnectParams(url);
+    if (!params.ok) return refuseUpgrade(socket, 400);
+
+    const origin = request.headers.origin;
+    // Browsers always send Origin; non-browser clients may omit it.
+    if (allowedOrigins !== null && origin !== undefined && !allowedOrigins.has(origin)) return refuseUpgrade(socket, 403);
+    if (!options.isLiveAvailable()) return refuseUpgrade(socket, 503);
+    if (connections.size + pendingUpgrades.size >= limits.maxConnections) return refuseUpgrade(socket, 503);
+    if (unauthenticated + pendingUpgrades.size >= limits.maxUnauthenticated) return refuseUpgrade(socket, 503);
+
+    // Reserve a slot until the handshake completes or the socket closes
+    // (ws answers an invalid handshake itself and never calls back), released
+    // exactly once, whichever happens first. close() destroys reserved sockets.
+    let reserved = true;
+    let socketClosed!: () => void;
+    pendingUpgrades.set(socket, new Promise<void>((resolve) => (socketClosed = resolve)));
+    const release = () => {
+      if (!reserved) return;
+      reserved = false;
+      pendingUpgrades.delete(socket);
+      socket.off("close", onSocketClose);
+      socketClosed();
+    };
+    const onSocketClose = () => release();
+    socket.once("close", onSocketClose);
+
+    void completeUpgrade(request, socket, head, params, release);
+  }
+
+  async function completeUpgrade(
+    request: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    params: { matchId: string; since: number | null },
+    release: () => void,
+  ): Promise<void> {
+    if (options.upgradeGate) {
+      try {
+        await options.upgradeGate(request);
+      } catch {
+        release();
+        socket.destroy();
+        return;
+      }
+    }
+    // Shutdown began (and destroyed this socket) while the upgrade was pending.
+    if (closing || socket.destroyed) {
+      release();
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      release();
+      if (closing) {
+        // Never leave an unmanaged socket behind once shutdown has started.
+        ws.terminate();
+        return;
+      }
+      connections.add(new Connection(ws, params.matchId, params.since));
+    });
+  }
+
+  options.server.on("upgrade", onUpgrade);
+  if (allowedOrigins === null) {
+    log("WS_ALLOWED_ORIGINS is not set: WebSocket connections are accepted from any origin (set it in production)");
+  }
+
+  return {
+    stats() {
+      let subscribed = 0;
+      for (const connection of connections) if (connection.isSubscribed) subscribed += 1;
+      return { connections: connections.size, pendingUpgrades: pendingUpgrades.size, unauthenticated, subscribed, timers };
+    },
+
+    close() {
+      closePromise ??= (async () => {
+        // From here on no upgrade completes: new ones get 503, pending ones are
+        // destroyed (their completion sees `closing` and creates no WebSocket).
+        closing = true;
+        const pending = [...pendingUpgrades.entries()];
+        for (const [socket] of pending) socket.destroy();
+        const open = [...connections];
+        for (const connection of open) connection.closeWith(CLOSE_CODES.GOING_AWAY, "server shutting down");
+        // Each connection terminates itself if its close handshake times out.
+        await Promise.all([...open.map((connection) => connection.closed), ...pending.map(([, done]) => done)]);
+        options.server.off("upgrade", onUpgrade);
+        await new Promise<void>((resolve) => wss.close(() => resolve()));
+      })();
+      return closePromise;
+    },
+  };
+}

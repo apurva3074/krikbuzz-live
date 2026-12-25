@@ -28,20 +28,29 @@ const authUserSelect = {
  * mistaken for an authentication failure.
  */
 export async function authenticateAccessToken(token: string): Promise<AuthUser> {
-  let userId: string;
+  return (await authenticateAccessTokenWithExpiry(token)).user;
+}
+
+/**
+ * The same authentication as authenticateAccessToken (one verification, one
+ * user lookup, the same errors), also returning when the token expires, for
+ * long-lived connections that must end at token expiry.
+ */
+export async function authenticateAccessTokenWithExpiry(token: string): Promise<{ user: AuthUser; expiresAt: Date }> {
+  let claims: { sub: string; exp: number };
   try {
-    userId = verifyAccessToken(token).sub;
+    claims = verifyAccessToken(token);
   } catch (error) {
     if (error instanceof InvalidTokenError) throw unauthenticatedError("invalid_token");
     throw error;
   }
 
   const user = await prisma.user.findUnique({
-    where: { id: userId },
+    where: { id: claims.sub },
     select: authUserSelect,
   });
   if (user === null) {
     throw unauthenticatedError("invalid_token");
   }
-  return user;
+  return { user, expiresAt: new Date(claims.exp * 1_000) };
 }
