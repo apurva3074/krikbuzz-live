@@ -92,7 +92,12 @@ function interceptNotify(afterNotify: () => Promise<void>): SimulatorDatabase {
             updateMany: (args) => tx.matchState.updateMany(args),
             findUnique: (args) => tx.matchState.findUnique(args),
           },
-          ball: { create: (args) => tx.ball.create(args), findMany: (args) => tx.ball.findMany(args) },
+          match: { findUnique: (args) => tx.match.findUnique(args) },
+          ball: {
+            create: (args) => tx.ball.create(args),
+            findMany: (args) => tx.ball.findMany(args),
+            findFirst: (args) => tx.ball.findFirst(args),
+          },
           $executeRawUnsafe: (query) => tx.$executeRawUnsafe(query),
           $queryRaw: async (query, ...values) => {
             const result = await tx.$queryRaw(query, ...values);

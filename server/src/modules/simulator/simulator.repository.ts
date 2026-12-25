@@ -28,6 +28,12 @@ import {
  * its generic type).
  */
 export interface SimulatorTransactionClient {
+  match: {
+    findUnique(args: {
+      where: { id: string };
+      select: { id: true; name: true; status: true };
+    }): Promise<{ id: string; name: string; status: MatchStatus } | null>;
+  };
   matchState: {
     updateMany(args: { where: { matchId: string; lastSeq: number }; data: MatchStateUpdateData }): Promise<{ count: number }>;
     findUnique(args: { where: { matchId: string } }): Promise<MatchState | null>;
@@ -39,6 +45,11 @@ export interface SimulatorTransactionClient {
       orderBy: { seq: "asc" };
       take?: number;
     }): Promise<Ball[]>;
+    findFirst(args: {
+      where: { matchId: string };
+      orderBy: { seq: "desc" };
+      select: { seq: true };
+    }): Promise<{ seq: number } | null>;
   };
   $executeRawUnsafe(query: string): Promise<number>;
   /** Tagged-template raw SELECT: interpolated values are sent as bind parameters. */
@@ -107,6 +118,18 @@ export interface RecoverySnapshot {
   persisted: PersistedState;
   /** All Ball rows, seq ascending, not filtered by MatchState.lastSeq. */
   deliveries: Delivery[];
+}
+
+/**
+ * A match's current state as one consistent read: the Match identity and
+ * status, its MatchState, and `lastSeq`, the seq of the latest persisted
+ * Ball (0 before the first ball), which the state includes.
+ */
+export interface MatchSnapshot {
+  match: { id: string; name: string; status: MatchStatus };
+  state: InningsState;
+  config: InningsConfig;
+  lastSeq: number;
 }
 
 export interface PersistDeliveryParams {
@@ -305,6 +328,55 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
     return records.map(fromBallRecord);
   }
 
+  /**
+   * The match's current snapshot, read in one REPEATABLE READ, READ ONLY
+   * transaction (one database snapshot for every row), or null when the match
+   * has neither a MatchState nor any Ball.
+   *
+   * `lastSeq` is MatchState.lastSeq, and is checked against the latest stored
+   * Ball in the same snapshot: a mismatch (a missing or extra ball) throws
+   * INCONSISTENT_SNAPSHOT rather than handing out a cursor that would make
+   * a client skip or repeat deliveries. Ball history without a MatchState
+   * throws MATCH_STATE_NOT_FOUND.
+   */
+  async function loadMatchSnapshot(matchId: string): Promise<MatchSnapshot | null> {
+    if (typeof matchId !== "string" || matchId.length === 0) {
+      throw new SimulatorRepositoryError("INVALID_QUERY", "Cannot load a snapshot: matchId must be a non-empty string");
+    }
+    let records;
+    try {
+      records = await db.$transaction(async (tx) => {
+        // Must precede every query of the transaction.
+        await tx.$executeRawUnsafe("SET TRANSACTION READ ONLY");
+        const state = await tx.matchState.findUnique({ where: { matchId } });
+        const match = await tx.match.findUnique({ where: { id: matchId }, select: { id: true, name: true, status: true } });
+        const latest = await tx.ball.findFirst({ where: { matchId }, orderBy: { seq: "desc" }, select: { seq: true } });
+        return { state, match, latest };
+      }, SNAPSHOT_TRANSACTION);
+    } catch (error) {
+      throw databaseError(`reading the snapshot of match ${matchId}`, error);
+    }
+
+    const { state, match, latest } = records;
+    if (state === null) {
+      if (latest === null) return null;
+      throw new SimulatorRepositoryError("MATCH_STATE_NOT_FOUND", `Match ${matchId} has Ball rows but no MatchState`);
+    }
+    if (match === null) {
+      // Unreachable while the foreign key holds; never hand out a partial snapshot.
+      throw new SimulatorRepositoryError("INCONSISTENT_SNAPSHOT", `MatchState of ${matchId} has no Match row`);
+    }
+    const latestSeq = latest?.seq ?? 0;
+    if (latestSeq !== state.lastSeq) {
+      throw new SimulatorRepositoryError(
+        "INCONSISTENT_SNAPSHOT",
+        `MatchState of ${matchId} is at lastSeq ${state.lastSeq} but the latest stored ball is seq ${latestSeq}`,
+      );
+    }
+    const persisted = fromMatchStateRecord(state);
+    return { match, state: persisted.state, config: persisted.config, lastSeq: persisted.state.lastSeq };
+  }
+
   /** Sets Match.status. Throws MATCH_NOT_FOUND when the match does not exist. */
   async function updateMatchStatus(matchId: string, status: MatchStatus): Promise<void> {
     let count: number;
@@ -323,6 +395,7 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
     loadDeliveriesAfter,
     persistDelivery,
     loadRecoverySnapshot,
+    loadMatchSnapshot,
     updateMatchStatus,
   };
 }

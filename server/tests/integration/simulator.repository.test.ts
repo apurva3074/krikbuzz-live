@@ -15,6 +15,7 @@ import {
   type SimulatorDatabase,
   type SimulatorTransactionClient,
 } from "../../src/modules/simulator/simulator.repository.js";
+import { toReadyMessage } from "../../src/modules/realtime/realtime.messages.js";
 import { prisma, resetDatabase } from "../support/db.js";
 import { simulateMatch } from "../support/simulated-match.js";
 
@@ -356,12 +357,14 @@ describe("loadRecoverySnapshot: read-only enforcement", () => {
       $transaction: (fn, options) =>
         prisma.$transaction(async (tx) => {
           const wrapped: SimulatorTransactionClient = {
+            match: { findUnique: (args) => tx.match.findUnique(args) },
             matchState: {
               updateMany: (args) => tx.matchState.updateMany(args),
               findUnique: (args) => tx.matchState.findUnique(args),
             },
             ball: {
               create: (args) => tx.ball.create(args),
+              findFirst: (args) => tx.ball.findFirst(args),
               findMany: async (args) => {
                 const rows = await tx.ball.findMany(args);
                 writeError = await rejection(
@@ -464,5 +467,98 @@ describe("loadDeliveriesAfter", () => {
     await repo.loadDeliveriesAfter(MATCH_ID, 3, 4);
     expect(await prisma.ball.findMany({ orderBy: [{ matchId: "asc" }, { seq: "asc" }] })).toEqual(before);
     expect(await stateRow()).toEqual(stateBefore);
+  });
+});
+
+describe("loadMatchSnapshot", () => {
+  it("returns null for an unknown match and for a Match with neither state nor balls", async () => {
+    expect(await repo.loadMatchSnapshot("ghost")).toBeNull();
+    await prisma.match.create({ data: { id: MATCH_ID, name: "Bare" } });
+    expect(await repo.loadMatchSnapshot(MATCH_ID)).toBeNull();
+  });
+
+  it("throws MATCH_STATE_NOT_FOUND for Ball history without a MatchState", async () => {
+    await prisma.match.create({ data: { id: MATCH_ID, name: "Orphaned balls" } });
+    await prisma.ball.createMany({ data: MATCH.deliveries.slice(0, 2).map(toBallCreateData) });
+    await expectRepositoryError(repo.loadMatchSnapshot(MATCH_ID), "MATCH_STATE_NOT_FOUND");
+  });
+
+  it("rejects an empty matchId with INVALID_QUERY", async () => {
+    await expectRepositoryError(repo.loadMatchSnapshot(""), "INVALID_QUERY");
+  });
+
+  it("describes a new match: lastSeq 0, the opening state, status UPCOMING", async () => {
+    const opening = await repo.createMatchWithState({ matchId: MATCH_ID, name: "Demo" });
+    const snapshot = await repo.loadMatchSnapshot(MATCH_ID);
+    expect(snapshot).toEqual({
+      match: { id: MATCH_ID, name: "Demo", status: "UPCOMING" },
+      state: opening,
+      config: DEMO_INNINGS_CONFIG,
+      lastSeq: 0,
+    });
+    expect(toReadyMessage(snapshot!)).toMatchObject({ type: "ready", lastSeq: 0, match: { status: "UPCOMING" } });
+  });
+
+  it("matches the persisted state and status, with lastSeq = the latest stored ball", async () => {
+    await repo.createMatchWithState({ matchId: MATCH_ID, name: "Demo" });
+    for (let seq = 1; seq <= 4; seq += 1) await repo.persistDelivery(persistArgs(seq));
+    await repo.updateMatchStatus(MATCH_ID, "LIVE");
+
+    const snapshot = await repo.loadMatchSnapshot(MATCH_ID);
+    const persisted = await repo.loadState(MATCH_ID);
+    expect(snapshot).toEqual({ match: { id: MATCH_ID, name: "Demo", status: "LIVE" }, ...persisted!, lastSeq: 4 });
+    expect(snapshot!.lastSeq).toBe((await repo.loadAllDeliveries(MATCH_ID)).at(-1)!.seq);
+  });
+
+  it.each([
+    ["an extra ball beyond lastSeq", async () => {
+      await seedHistory(10);
+      await prisma.ball.create({ data: toBallCreateData(delivery(11)) });
+    }],
+    ["a lastSeq ahead of the stored balls", async () => {
+      await prisma.match.create({
+        data: { id: MATCH_ID, name: "Seeded", state: { create: toMatchStateUpdateData(stateAfter(10), DEMO_INNINGS_CONFIG) } },
+      });
+      await prisma.ball.createMany({ data: MATCH.deliveries.slice(0, 9).map(toBallCreateData) });
+    }],
+  ])("throws INCONSISTENT_SNAPSHOT for %s instead of handing out a wrong cursor", async (_label, seed) => {
+    await seed();
+    await expectRepositoryError(repo.loadMatchSnapshot(MATCH_ID), "INCONSISTENT_SNAPSHOT");
+  });
+
+  it("reads one consistent snapshot while a delivery and a status change commit between its reads", async () => {
+    await seedHistory(10);
+    let committedDuringSnapshot = false;
+    // After the MatchState read, commit ball 11 and a status change on another connection.
+    const hooked = prisma.$extends({
+      query: {
+        matchState: {
+          async findUnique({ args, query }) {
+            const result = await query(args);
+            if (!committedDuringSnapshot) {
+              committedDuringSnapshot = true;
+              await repo.persistDelivery(persistArgs(11));
+              await repo.updateMatchStatus(MATCH_ID, "LIVE");
+            }
+            return result;
+          },
+        },
+      },
+    });
+    const snapshot = await createSimulatorRepository(hooked).loadMatchSnapshot(MATCH_ID);
+
+    expect(committedDuringSnapshot).toBe(true);
+    expect((await stateRow()).lastSeq).toBe(11); // the writes really committed
+    // Without one snapshot, the later reads would see seq 11 / LIVE and disagree with lastSeq 10.
+    expect(snapshot).toMatchObject({ lastSeq: 10, state: stateAfter(10), match: { status: "UPCOMING" } });
+    expect((await repo.loadMatchSnapshot(MATCH_ID))!).toMatchObject({ lastSeq: 11, match: { status: "LIVE" } });
+  });
+
+  it("builds a ready message from the loaded snapshot without internal fields", async () => {
+    await seedHistory(15);
+    const message = toReadyMessage((await repo.loadMatchSnapshot(MATCH_ID))!);
+    const json = JSON.stringify(message);
+    for (const internal of ["updatedAt", "createdAt", "isCompleted", '"id"']) expect(json).not.toContain(internal);
+    expect(message.lastSeq).toBe(15);
   });
 });

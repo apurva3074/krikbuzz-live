@@ -18,6 +18,12 @@ function fakeDatabase(options: { stateLastSeq?: number | null; balls?: Ball[]; f
   const calls: { op: string; args: unknown[] }[] = [];
   const stateLastSeq = options.stateLastSeq === undefined ? 0 : options.stateLastSeq;
   const tx: SimulatorTransactionClient = {
+    match: {
+      findUnique: async (args) => {
+        calls.push({ op: "match.findUnique", args: [args] });
+        return null;
+      },
+    },
     matchState: {
       updateMany: async (args) => {
         calls.push({ op: "matchState.updateMany", args: [args] });
@@ -37,6 +43,10 @@ function fakeDatabase(options: { stateLastSeq?: number | null; balls?: Ball[]; f
       findMany: async (args) => {
         calls.push({ op: "ball.findMany", args: [args] });
         return options.balls ?? [];
+      },
+      findFirst: async (args) => {
+        calls.push({ op: "ball.findFirst", args: [args] });
+        return null;
       },
     },
     $executeRawUnsafe: async (query) => {
