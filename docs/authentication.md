@@ -1,0 +1,146 @@
+# Authentication & Authorization (Module 02)
+
+Server: `server/`. All commands below are run from the `server/` directory.
+
+## Overview
+
+| Endpoint | Access | Success |
+|---|---|---|
+| `POST /api/auth/signup` | public | `201 { token, user }` |
+| `POST /api/auth/login` | public | `200 { token, user }` |
+| `GET /api/auth/me` | any authenticated user | `200 { user }` |
+| `GET /api/admin/*` | `ADMIN` only (router-level guard) | per route |
+| `GET /api/health` | public | `200 { status: "ok" }` |
+
+`user` is always exactly `{ id, name, email, role, createdAt }`. Tokens are
+HS256 JWTs valid for `JWT_EXPIRES_IN` (default `1h`) and carry only the user
+id. The role is read from the database on every request, so role changes take
+effect immediately, even for tokens issued earlier.
+
+Errors use `{ "error": { "code", "message", "details"? } }`:
+`401 UNAUTHENTICATED` (no / invalid / expired token), `401 INVALID_CREDENTIALS`
+(login), `403 FORBIDDEN` (authenticated, wrong role), `409 EMAIL_IN_USE`,
+`400 VALIDATION_ERROR` / `INVALID_JSON`, `500 INTERNAL_ERROR`.
+
+New accounts are always `FAN`. There is **no HTTP endpoint** that grants
+`ADMIN`; use the CLI below.
+
+## Promoting a user to ADMIN
+
+```bash
+npm run build                      # compiles src/scripts/promote-admin.ts → dist/
+npm run admin:promote -- --email <email> --confirm-database <database-name> --confirm-host <hostname>
+```
+
+During local development, without building:
+
+```bash
+npm run admin:promote:dev -- --email <email> --confirm-database <database-name> --confirm-host <hostname>
+```
+
+`admin:promote` runs the compiled JavaScript with plain Node, so it works in a
+production install without dev dependencies (`tsx` is dev-only). Configuration
+comes from the same validated loader as the server: real environment
+variables, falling back to `server/.env`. A production deployment must
+therefore provide the production `DATABASE_URL` (and the other required
+variables) in the environment where the command runs.
+
+### Step 1 — confirm the target database
+
+Run the command **without** the confirmation flags first. Nothing is
+changed; the CLI prints which database it would modify (database name,
+hostname and explicit port only — never credentials):
+
+```text
+$ npm run admin:promote -- --email apurva@example.com
+[admin:promote] Target database: "<database-name>" on host <hostname>
+[admin:promote] Refusing to run: confirmation of both the database name and host is required. No changes made.
+[admin:promote] If this is the intended database, re-run with: --confirm-database <database-name> --confirm-host <hostname>
+```
+
+Check that the database name **and** hostname are the environment you
+intend. Both are required because different environments can share a
+database name (every Neon project's default database is `neondb`). Do not
+assume the development database is the production database.
+
+### Step 2 — promote
+
+```text
+$ npm run admin:promote -- --email apurva@example.com --confirm-database <database-name> --confirm-host <hostname>
+[admin:promote] Target database: "<database-name>" on host <hostname>
+[admin:promote] Promoted apurva@example.com (id <uuid>): FAN -> ADMIN.
+```
+
+`--confirm-host` is the hostname exactly as printed: lower-case, without
+port, credentials or `postgresql://`. With Neon, the pooled (`-pooler`) and
+direct hostnames are different values — confirm the one shown.
+
+The email is trimmed and lower-cased like signup/login. Only the `role`
+column is written (Prisma also updates `updatedAt`), and only if the user is
+still `FAN` at that moment.
+
+### Results and exit codes
+
+| Situation | Output (abridged) | Exit |
+|---|---|---|
+| FAN promoted | `Promoted … FAN -> ADMIN.` | `0` |
+| Already ADMIN | `… is already ADMIN. No changes made.` | `0` |
+| `--help` | usage | `0` |
+| No such user | `Error: no user found with email … No changes made.` | `1` |
+| Database error / unreachable | `Error: database operation failed: <error class (code)>.` | `1` |
+| Invalid configuration | `Invalid environment configuration: - <KEY> <rule>` | `1` |
+| Missing / invalid `--email`, unknown or repeated option | `Error: …` + usage | `2` |
+| Missing `--confirm-database` and/or `--confirm-host` | `Refusing to run: confirmation of both the database name and host is required.` | `2` |
+| `--confirm-database` ≠ target name (exact, case-sensitive) | `Refusing to run: --confirm-database does not match the target …` | `2` |
+| `--confirm-host` ≠ target hostname (exact) | `Refusing to run: --confirm-host does not match the target …` | `2` |
+
+No database query is made before both confirmations match. Supplied
+confirmation values are never echoed; the output only names which flag
+failed. The connection is
+closed on every path. Errors print the error class and Prisma code only, never
+connection strings, passwords or the JWT secret.
+
+### Step 3 — verify the role
+
+Log in as the promoted user (or reuse an existing token) and call:
+
+```bash
+curl -H "Authorization: Bearer <token>" http://localhost:4000/api/auth/me
+# → { "user": { …, "role": "ADMIN", … } }
+curl -H "Authorization: Bearer <token>" http://localhost:4000/api/admin/test
+# → 200 { "status": "ok", "access": "admin" }   (a FAN receives 403 FORBIDDEN)
+```
+
+To demote, there is currently no CLI; it must be done by an operator directly
+in the database (see limitations).
+
+## Testing
+
+- `npm run test:unit` — no database (Prisma mocked or unreachable placeholder).
+- `npm run test:integration` — **only** against the database in
+  `server/.env.test`, whose name must end in `_test` and differ from the
+  development database. A guard enforces this before any test runs and again
+  before every table reset. Apply migrations to it with `npm run db:deploy:test`.
+
+## Known limitations / deferred security work
+
+1. **No rate limiting / brute-force protection** on signup and login
+   (`TODO(security)` in `auth.routes.ts`). Required before deployment.
+2. **No token revocation.** A stolen token remains valid until it expires
+   (≤ 1h); deleting the user or changing their role takes effect immediately,
+   but logout is client-side only. No refresh tokens.
+3. **Signup reveals whether an email is registered** (`409 EMAIL_IN_USE`) —
+   an accepted trade-off. Login does not reveal it (identical 401 and timing).
+4. **Email uniqueness relies on application lower-casing.** The database
+   index on `email` is case-sensitive; every write path must use the shared
+   email schema. A case-insensitive index (e.g. on `lower(email)` or `citext`)
+   would enforce it in the database.
+5. **CLI confirmation guards against mistakes, not malice.** Anyone with
+   access to a `DATABASE_URL` can read the name and host from it; the
+   confirmations only prevent promoting in the wrong environment by accident.
+6. **No audit trail** for promotions beyond the CLI's console output, and no
+   demotion CLI.
+7. **JWT secret rotation** invalidates all tokens at once (single secret,
+   no key id). Secret strength is checked by length only (≥ 32 characters).
+8. Passwords are not Unicode-normalised: visually identical passwords typed in
+   different normalisation forms are treated as different.

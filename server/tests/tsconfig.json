@@ -1,0 +1,6 @@
+{
+  // Editor support only: VS Code uses the nearest tsconfig.json, so this makes
+  // files under tests/ use the same settings as `npm run typecheck`
+  // (including src/types/express.d.ts). Never used by the build.
+  "extends": "../tsconfig.test.json"
+}
