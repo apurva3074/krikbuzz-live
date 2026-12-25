@@ -520,3 +520,46 @@ describe("catch-up after the listener reconnects", () => {
     expect(store.maxActiveDeliveryCalls).toBe(1);
   });
 });
+
+/** Resolves after `n` microtasks (no timers). */
+async function microtasks(n: number): Promise<void> {
+  for (let i = 0; i < n; i += 1) await Promise.resolve();
+}
+
+const OFFSETS = range(0, 12);
+
+describe("fetch requests while a fetch loop is ending (H1b)", () => {
+  /** A live subscriber; then ball 1 is committed and its fetch started. */
+  async function startFetchOfBallOne(): Promise<FakeSink> {
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: null, sink });
+    await flush();
+    store.commit(1);
+    manager.onNotification({ matchId: "demo", seq: 1 });
+    return sink;
+  }
+
+  function expectSettled(sink: FakeSink): void {
+    expect(sink.balls()).toEqual([1, 2]);
+    expect(store.maxActiveDeliveryCalls).toBe(1); // never two fetches at once
+    expect(manager.stats()).toEqual([{ matchId: "demo", lastFetchedSeq: 2, subscribers: 1, fetching: false }]);
+  }
+
+  it.each(OFFSETS)("never loses a notification arriving %i microtasks after a fetch started", async (offset) => {
+    const sink = await startFetchOfBallOne();
+    await microtasks(offset);
+    store.commit(1);
+    manager.onNotification({ matchId: "demo", seq: 2 });
+    await flush(); // no further notification: ball 2 must arrive anyway
+    expectSettled(sink);
+  });
+
+  it.each(OFFSETS)("never loses a listener catch-up arriving %i microtasks after a fetch started", async (offset) => {
+    const sink = await startFetchOfBallOne();
+    await microtasks(offset);
+    store.commit(1);
+    manager.onListenerConnected({ reconnect: true });
+    await flush();
+    expectSettled(sink);
+  });
+});

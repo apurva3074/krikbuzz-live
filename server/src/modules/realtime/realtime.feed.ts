@@ -499,7 +499,12 @@ class MatchFeed {
     this.requestFetch();
   }
 
-  /** Coalescing: at most one fetch runs, plus one more pass if requested meanwhile. */
+  /**
+   * Coalescing: at most one fetch runs, plus one more pass if requested
+   * meanwhile. `fetching` is set here and cleared by fetchLoop itself, in the
+   * same turn as its last `fetchRequested` check, so a request is either
+   * seen by the running loop or starts a new one: never lost, never doubled.
+   */
   requestFetch(): void {
     if (this.closed || this.lastFetchedSeq === null) return;
     if (this.fetching) {
@@ -507,9 +512,7 @@ class MatchFeed {
       return;
     }
     this.fetching = true;
-    this.loop = this.fetchLoop().finally(() => {
-      this.fetching = false;
-    });
+    this.loop = this.fetchLoop();
   }
 
   /** The first subscriber to go live positions the feed; then anything newer is fetched. */
@@ -538,20 +541,25 @@ class MatchFeed {
 
   private async fetchLoop(): Promise<void> {
     let failures = 0;
-    do {
-      this.fetchRequested = false;
-      try {
-        await this.fetchAll();
-        failures = 0;
-      } catch (error) {
-        if (this.closed) return;
-        failures += 1;
-        const delay = backoff(this.limits, failures);
-        this.log(`feed ${this.matchId}: fetch after seq ${this.lastFetchedSeq} failed (${describe(error)}); retrying in ${delay} ms`);
-        await sleep(delay, this.abort.signal);
-        this.fetchRequested = true;
-      }
-    } while (this.fetchRequested && !this.closed);
+    try {
+      do {
+        this.fetchRequested = false;
+        try {
+          await this.fetchAll();
+          failures = 0;
+        } catch (error) {
+          if (this.closed) return;
+          failures += 1;
+          const delay = backoff(this.limits, failures);
+          this.log(`feed ${this.matchId}: fetch after seq ${this.lastFetchedSeq} failed (${describe(error)}); retrying in ${delay} ms`);
+          await sleep(delay, this.abort.signal);
+          this.fetchRequested = true;
+        }
+      } while (this.fetchRequested && !this.closed);
+    } finally {
+      // Synchronous with the loop's exit: no window in which a request is lost.
+      this.fetching = false;
+    }
   }
 
   /** Reads every ball after lastFetchedSeq, page by page, and offers each to all subscribers. */
