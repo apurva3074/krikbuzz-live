@@ -47,6 +47,12 @@ export const envSchema = z.object({
       { error: "must be a valid postgresql:// connection string" },
     ),
 
+  // Direct (non-pooled) PostgreSQL URL for the simulator's advisory-lock
+  // leadership connection. Optional and deliberately not validated here: the
+  // leadership module checks it and, if it is missing or pooled, logs an
+  // error and skips leadership while the HTTP server keeps running.
+  DIRECT_DATABASE_URL: optional(z.string().optional()),
+
   JWT_SECRET: z
     .string({ error: "is required" })
     .min(32, { error: "must be at least 32 characters" }),
