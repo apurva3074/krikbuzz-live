@@ -1,7 +1,8 @@
 import type { Request, Response } from "express";
+import { requireAuthUser } from "../../middleware/authenticate.js";
 import type { LoginInput, SignupInput } from "./auth.schemas.js";
 import * as authService from "./auth.service.js";
-import type { AuthResponse } from "./auth.types.js";
+import type { AuthResponse, MeResponse } from "./auth.types.js";
 
 /**
  * HTTP layer only: the body has already been validated and normalised by
@@ -22,5 +23,12 @@ export async function login(
   res: Response<AuthResponse>,
 ): Promise<void> {
   const result = await authService.login(req.body);
+  res.status(200).json(result);
+}
+
+/** Mounted behind `authenticate`: the user id comes only from the verified token. */
+export async function me(req: Request, res: Response<MeResponse>): Promise<void> {
+  const { id } = requireAuthUser(req);
+  const result = await authService.getCurrentUser(id);
   res.status(200).json(result);
 }

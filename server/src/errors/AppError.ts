@@ -9,6 +9,7 @@ export type ErrorCode =
   | "BAD_REQUEST"
   | "EMAIL_IN_USE"
   | "INVALID_CREDENTIALS"
+  | "UNAUTHENTICATED"
   | "NOT_FOUND"
   | "INTERNAL_ERROR";
 

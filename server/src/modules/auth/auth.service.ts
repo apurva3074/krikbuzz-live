@@ -4,7 +4,7 @@ import { signAccessToken } from "../../lib/jwt.js";
 import { hashPassword, verifyPassword } from "../../lib/password.js";
 import { prisma } from "../../lib/prisma.js";
 import type { LoginInput, SignupInput } from "./auth.schemas.js";
-import type { AuthResponse, PublicUser } from "./auth.types.js";
+import type { AuthResponse, MeResponse, PublicUser } from "./auth.types.js";
 
 /** Columns selected for any user returned to a client. */
 const publicUserSelect = {
@@ -101,4 +101,20 @@ export async function login(input: LoginInput): Promise<AuthResponse> {
   }
 
   return buildAuthResponse(user);
+}
+
+/**
+ * Returns the current public profile of an authenticated user, read fresh
+ * from the database (so `role` is always current). If the account was
+ * deleted after authentication, the request is treated as unauthenticated.
+ */
+export async function getCurrentUser(userId: string): Promise<MeResponse> {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: publicUserSelect,
+  });
+  if (user === null) {
+    throw new AppError(401, "UNAUTHENTICATED", "Invalid or expired access token");
+  }
+  return { user: toPublicUser(user) };
 }
