@@ -52,6 +52,7 @@ export const errorHandler: ErrorRequestHandler = (error, _req, res, next) => {
   }
 
   if (error instanceof AppError) {
+    if (error.headers) res.set(error.headers);
     sendError(res, error.status, error.code, error.message, error.details);
     return;
   }

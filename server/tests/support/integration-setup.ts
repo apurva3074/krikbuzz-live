@@ -8,3 +8,12 @@ import { assertSafeTestDatabase, readEnvFile } from "./test-db-guard.js";
 const devEnv = readEnvFile(new URL("../../.env", import.meta.url));
 
 assertSafeTestDatabase(process.env.DATABASE_URL, [devEnv.DATABASE_URL]);
+
+/**
+ * Mirror production startup (src/server.ts → startServer): integration tests
+ * build the app with createApp() directly, so perform the same startup
+ * initialisation before any request is sent. Imported only after the guard
+ * has passed.
+ */
+const { initPasswordHashing } = await import("../../src/lib/password.js");
+await initPasswordHashing();

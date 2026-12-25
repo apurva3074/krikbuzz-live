@@ -1,5 +1,5 @@
-import type { Request, RequestHandler, Response } from "express";
-import { AppError } from "../errors/AppError.js";
+import type { Request, RequestHandler } from "express";
+import { unauthenticatedError } from "../errors/unauthenticated.js";
 import { InvalidTokenError, verifyAccessToken } from "../lib/jwt.js";
 import { prisma } from "../lib/prisma.js";
 import type { AuthUser } from "../modules/auth/auth.types.js";
@@ -25,24 +25,6 @@ export function extractBearerToken(header: string | undefined): string | null {
 }
 
 /**
- * Responds 401 UNAUTHENTICATED. The body is deliberately generic and the
- * same for every token problem (malformed, tampered, expired, wrong secret,
- * deleted user), so clients learn nothing about verification internals.
- * The WWW-Authenticate header follows RFC 6750.
- */
-function unauthenticated(res: Response, invalidToken: boolean): AppError {
-  res.set(
-    "WWW-Authenticate",
-    invalidToken ? 'Bearer realm="krikbuzz-api", error="invalid_token"' : 'Bearer realm="krikbuzz-api"',
-  );
-  return new AppError(
-    401,
-    "UNAUTHENTICATED",
-    invalidToken ? "Invalid or expired access token" : "Authentication required",
-  );
-}
-
-/**
  * Authenticates the request from its Bearer access token.
  *
  * 1. Requires `Authorization: Bearer <token>`           → else 401
@@ -52,20 +34,22 @@ function unauthenticated(res: Response, invalidToken: boolean): AppError {
  *    never taken from the token or from anything the client sends)
  * 4. Sets req.user and calls next()
  *
+ * Every 401 comes from unauthenticatedError() (errors/unauthenticated.ts):
+ * one generic body per reason plus the matching WWW-Authenticate header.
  * Database errors are not swallowed: they propagate to the error handler
  * as 500 INTERNAL_ERROR, and next() is never called without a user.
  */
-export const authenticate: RequestHandler = async (req, res, next) => {
+export const authenticate: RequestHandler = async (req, _res, next) => {
   const token = extractBearerToken(req.headers.authorization);
   if (token === null) {
-    throw unauthenticated(res, false);
+    throw unauthenticatedError("missing_token");
   }
 
   let userId: string;
   try {
     userId = verifyAccessToken(token).sub;
   } catch (error) {
-    if (error instanceof InvalidTokenError) throw unauthenticated(res, true);
+    if (error instanceof InvalidTokenError) throw unauthenticatedError("invalid_token");
     throw error;
   }
 
@@ -74,7 +58,7 @@ export const authenticate: RequestHandler = async (req, res, next) => {
     select: authUserSelect,
   });
   if (user === null) {
-    throw unauthenticated(res, true);
+    throw unauthenticatedError("invalid_token");
   }
 
   req.user = user;

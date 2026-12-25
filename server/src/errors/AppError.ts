@@ -33,12 +33,21 @@ export class AppError extends Error {
   readonly status: number;
   readonly code: ErrorCode;
   readonly details: unknown;
+  /** Response headers sent with this error (e.g. WWW-Authenticate on 401). */
+  readonly headers: Readonly<Record<string, string>> | undefined;
 
-  constructor(status: number, code: ErrorCode, message: string, details?: unknown) {
+  constructor(
+    status: number,
+    code: ErrorCode,
+    message: string,
+    details?: unknown,
+    options: { headers?: Readonly<Record<string, string>> } = {},
+  ) {
     super(message);
     this.name = "AppError";
     this.status = status;
     this.code = code;
     this.details = details;
+    this.headers = options.headers;
   }
 }

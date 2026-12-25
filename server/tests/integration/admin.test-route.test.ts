@@ -191,6 +191,38 @@ describe("admin router is protected by default (router-level guard)", () => {
   });
 });
 
+describe("GET /api/admin/test — 401 vs 403 headers (audit D2)", () => {
+  it("401s carry WWW-Authenticate: no token / invalid token / deleted user", async () => {
+    const missing = await get();
+    expect(missing.status).toBe(401);
+    expect(missing.headers["www-authenticate"]).toBe('Bearer realm="krikbuzz-api"');
+
+    const invalid = await get("Bearer not-a-jwt");
+    expect(invalid.status).toBe(401);
+    expect(invalid.headers["www-authenticate"]).toBe('Bearer realm="krikbuzz-api", error="invalid_token"');
+
+    await prisma.user.delete({ where: { id: userId } });
+    const deleted = await get(`Bearer ${token}`);
+    expect(deleted.status).toBe(401);
+    expect(deleted.headers["www-authenticate"]).toBe('Bearer realm="krikbuzz-api", error="invalid_token"');
+  });
+
+  it("FAN: 403 FORBIDDEN unchanged and WITHOUT WWW-Authenticate", async () => {
+    const res = await get(`Bearer ${token}`);
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual(FORBIDDEN);
+    expect(res.headers["www-authenticate"]).toBeUndefined();
+  });
+
+  it("ADMIN: 200 unchanged and WITHOUT WWW-Authenticate", async () => {
+    await setRole("ADMIN");
+    const res = await get(`Bearer ${token}`);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(OK);
+    expect(res.headers["www-authenticate"]).toBeUndefined();
+  });
+});
+
 describe("regressions: public routes stay public", () => {
   it("health, signup and login need no token", async () => {
     expect((await request(app).get("/api/health")).body).toEqual({ status: "ok" });

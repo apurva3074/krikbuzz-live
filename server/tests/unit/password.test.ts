@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hashPassword, verifyPassword } from "../../src/lib/password.js";
+import { hashPassword, initPasswordHashing, verifyPassword } from "../../src/lib/password.js";
 
 describe("password hashing", () => {
   it("produces a bcrypt hash using the configured BCRYPT_ROUNDS", async () => {
@@ -22,8 +22,8 @@ describe("password hashing", () => {
   });
 
   it("returns false for a missing hash (unknown user) after doing comparable bcrypt work", async () => {
-    // Warm the lazily-created dummy hash so the timed calls compare like with like.
-    await verifyPassword("warm-up", null);
+    // Startup initialisation (done by startServer in production).
+    await initPasswordHashing();
     const hash = await hashPassword("StrongPassword123");
 
     const t0 = performance.now();

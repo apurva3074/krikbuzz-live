@@ -1,4 +1,5 @@
 import { AppError } from "../../errors/AppError.js";
+import { unauthenticatedError } from "../../errors/unauthenticated.js";
 import { Prisma, UserRole } from "../../generated/prisma/client.js";
 import { signAccessToken } from "../../lib/jwt.js";
 import { hashPassword, verifyPassword } from "../../lib/password.js";
@@ -106,7 +107,9 @@ export async function login(input: LoginInput): Promise<AuthResponse> {
 /**
  * Returns the current public profile of an authenticated user, read fresh
  * from the database (so `role` is always current). If the account was
- * deleted after authentication, the request is treated as unauthenticated.
+ * deleted after the authenticate middleware ran, the request gets exactly the
+ * same 401 (body and WWW-Authenticate header) as a token for a deleted user.
+ * Database errors propagate unchanged (→ 500), never as 401.
  */
 export async function getCurrentUser(userId: string): Promise<MeResponse> {
   const user = await prisma.user.findUnique({
@@ -114,7 +117,7 @@ export async function getCurrentUser(userId: string): Promise<MeResponse> {
     select: publicUserSelect,
   });
   if (user === null) {
-    throw new AppError(401, "UNAUTHENTICATED", "Invalid or expired access token");
+    throw unauthenticatedError("invalid_token");
   }
   return { user: toPublicUser(user) };
 }

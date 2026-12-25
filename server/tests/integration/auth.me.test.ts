@@ -204,6 +204,55 @@ describe("GET /api/auth/me — rejected with 401", () => {
   });
 });
 
+describe("GET /api/auth/me — standardised 401 headers (audit D2)", () => {
+  const MISSING_CHALLENGE = 'Bearer realm="krikbuzz-api"';
+  const INVALID_CHALLENGE = 'Bearer realm="krikbuzz-api", error="invalid_token"';
+
+  it("missing token: existing body + plain Bearer challenge", async () => {
+    const res = await getMe();
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual(MISSING);
+    expect(res.headers["www-authenticate"]).toBe(MISSING_CHALLENGE);
+  });
+
+  it("malformed header (no Bearer token): treated as missing", async () => {
+    const res = await getMe("Basic dXNlcjpwYXNz");
+    expect(res.body).toEqual(MISSING);
+    expect(res.headers["www-authenticate"]).toBe(MISSING_CHALLENGE);
+  });
+
+  it.each([
+    ["garbage token", () => "garbage"],
+    ["expired token", () => {
+      const past = Math.floor(Date.now() / 1000) - 7200;
+      return craft({ expiresIn: undefined }, { iat: past, exp: past + 3600 });
+    }],
+    ["wrong secret", () => craft({}, {}, "not-the-server-secret-but-long-enough-1234")],
+  ])("invalid token (%s): existing body + invalid_token challenge", async (_label, make) => {
+    const res = await getMe(`Bearer ${make()}`);
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual(INVALID);
+    expect(res.headers["www-authenticate"]).toBe(INVALID_CHALLENGE);
+  });
+
+  it("deleted user: existing body + invalid_token challenge, no user data", async () => {
+    await prisma.user.delete({ where: { id: user.id } });
+    const res = await getMe(`Bearer ${token}`);
+
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual(INVALID);
+    expect(res.headers["www-authenticate"]).toBe(INVALID_CHALLENGE);
+    expect(res.text).not.toContain(user.id);
+    expect(res.text).not.toContain(account.email);
+  });
+
+  it("success carries no WWW-Authenticate header", async () => {
+    const res = await getMe(`Bearer ${token}`);
+    expect(res.status).toBe(200);
+    expect(res.headers["www-authenticate"]).toBeUndefined();
+  });
+});
+
 describe("regressions", () => {
   it("GET /api/health is unchanged and needs no token", async () => {
     const res = await request(app).get("/api/health");
