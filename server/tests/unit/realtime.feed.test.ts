@@ -25,6 +25,8 @@ class FakeStore implements FeedStore {
   hidden = new Set<number>();
   beforeDeliveries: ((after: number) => Promise<void> | void) | null = null;
   beforeSnapshot: (() => Promise<void> | void) | null = null;
+  /** Runs once the snapshot has been read (e.g. to commit balls right after it). */
+  afterSnapshot: (() => void) | null = null;
 
   commit(count: number): void {
     this.visible += count;
@@ -51,7 +53,9 @@ class FakeStore implements FeedStore {
     await this.beforeSnapshot?.();
     if (matchId !== "demo") return null;
     const state = this.visible < MATCH.deliveries.length ? MATCH.before[this.visible]! : MATCH.current;
-    return { match: { id: "demo", name: "Demo", status: "LIVE" }, state, config: { ...DEMO_INNINGS_CONFIG }, lastSeq: this.visible };
+    const snapshot = { match: { id: "demo", name: "Demo", status: "LIVE" as const }, state, config: { ...DEMO_INNINGS_CONFIG }, lastSeq: this.visible };
+    this.afterSnapshot?.();
+    return snapshot;
   }
 }
 
@@ -561,5 +565,58 @@ describe("fetch requests while a fetch loop is ending (H1b)", () => {
     manager.onListenerConnected({ reconnect: true });
     await flush();
     expectSettled(sink);
+  });
+});
+
+describe("live -> syncing transitions while a sync loop is ending (H1)", () => {
+  /** Balls 1..3 are committed right after the snapshot (at seq 0) is read. */
+  function commitThreeAfterSnapshot(): void {
+    store.afterSnapshot = () => {
+      store.afterSnapshot = null;
+      store.commit(3);
+    };
+  }
+
+  /** Commits up to seq 10, then asserts exactly-once ordered delivery and a live subscriber. */
+  async function expectDeliversThroughTen(sink: FakeSink, sub: { state: string }, first: "ready" | "ball"): Promise<void> {
+    await vi.advanceTimersByTimeAsync(500);
+    await commitAndNotify(10 - store.visible);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(sink.types()[0]).toBe(first);
+    expect(sink.balls()).toEqual(range(1, 10)); // in order, no gaps, no repeats
+    expect(sink.closedWith).toBeNull();
+    expect(sub.state).toBe("live"); // never left in "syncing"
+  }
+
+  it.each([1, 2, 3, 4])("recovers when a queue of %i fills right after the subscriber went live", async (maxQueuedMessages) => {
+    setUp({ maxQueuedMessages });
+    commitThreeAfterSnapshot();
+    const sink = new FakeSink({ delayMs: 5 });
+    const sub = manager.subscribe({ matchId: "demo", since: null, sink });
+    await expectDeliversThroughTen(sink, sub, "ready");
+  });
+
+  it.each(OFFSETS)("recovers when the feed's offer lands %i microtasks after going live", async (offset) => {
+    setUp({ maxQueuedMessages: 2 });
+    commitThreeAfterSnapshot();
+    store.beforeDeliveries = () => microtasks(offset);
+    const sink = new FakeSink({ delayMs: 5 });
+    const sub = manager.subscribe({ matchId: "demo", since: null, sink });
+    await expectDeliversThroughTen(sink, sub, "ready");
+  });
+
+  it.each(OFFSETS)("delivers every ball once, in order, when several arrive during a resync (offset %i)", async (offset) => {
+    setUp({ maxQueuedMessages: 2 });
+    store.commit(2);
+    const sink = new FakeSink({ delayMs: 5 });
+    const sub = manager.subscribe({ matchId: "demo", since: 0, sink });
+    store.beforeDeliveries = () => microtasks(offset);
+    // Balls committed one by one while the reconnect is replaying and syncing.
+    for (let i = 0; i < 4; i += 1) {
+      await vi.advanceTimersByTimeAsync(3);
+      await commitAndNotify(1);
+    }
+    await expectDeliversThroughTen(sink, sub, "ball");
+    expect(sink.types().filter((t) => t === "resumed")).toHaveLength(1);
   });
 });

@@ -200,7 +200,8 @@ class Subscriber implements Subscription {
   private overflowed = false;
   private readonly queue: Outbound[] = [];
   private pumping = false;
-  private syncTask: Promise<void> | null = null;
+  /** True from startSync() until the sync loop has exited (cleared by the loop itself). */
+  private syncRunning = false;
   private roomWaiters: (() => void)[] = [];
   private readonly abort = new AbortController();
   private resolveClosed!: (reason: SubscriberCloseReason | "unsubscribed") => void;
@@ -292,58 +293,71 @@ class Subscriber implements Subscription {
     }
   }
 
+  /**
+   * Starts the sync loop unless it is running. `syncRunning` is cleared by
+   * the loop in the same turn as its last `state` check, so a switch back to
+   * "syncing" is either seen by the running loop or starts a new one: never
+   * lost, and two loops never overlap.
+   */
   private startSync(): void {
-    if (this.syncTask !== null) return;
-    this.syncTask = this.sync()
-      .catch((error: unknown) => this.fail(error))
-      .finally(() => {
-        this.syncTask = null;
-      });
+    if (this.syncRunning) return;
+    this.syncRunning = true;
+    void this.sync();
   }
 
-  /** Drains the buffer in order, filling gaps from PostgreSQL, then goes live. */
+  /**
+   * Drains the buffer in order, filling gaps from PostgreSQL, then goes live.
+   * The loop, its error handling and the flag reset are in this one function:
+   * an `await` between the loop exit and the reset would reopen the window.
+   */
   private async sync(): Promise<void> {
-    while (this.state === "syncing") {
-      if (this.overflowed) {
-        this.overflowed = false;
-        this.buffer = [];
-        await this.fillFromDatabase(this.feed.matchId, null);
-        continue;
-      }
-      let gap = false;
-      while (this.buffer.length > 0) {
-        const event = this.buffer[0]!;
-        if (event.seq <= this.cursor!) {
-          this.buffer.shift();
+    try {
+      while (this.state === "syncing") {
+        if (this.overflowed) {
+          this.overflowed = false;
+          this.buffer = [];
+          await this.fillFromDatabase(this.feed.matchId, null);
           continue;
         }
-        if (event.seq !== this.cursor! + 1) {
-          gap = true;
-          break;
+        let gap = false;
+        while (this.buffer.length > 0) {
+          const event = this.buffer[0]!;
+          if (event.seq <= this.cursor!) {
+            this.buffer.shift();
+            continue;
+          }
+          if (event.seq !== this.cursor! + 1) {
+            gap = true;
+            break;
+          }
+          await this.waitForRoom();
+          // The buffer may have been discarded (overflow) while waiting.
+          if (this.buffer[0] !== event) break;
+          this.buffer.shift();
+          this.push({ data: event.data, cursorAfter: event.seq });
+          this.cursor = event.seq;
         }
-        await this.waitForRoom();
-        // The buffer may have been discarded (overflow) while waiting.
-        if (this.buffer[0] !== event) break;
-        this.buffer.shift();
-        this.push({ data: event.data, cursorAfter: event.seq });
-        this.cursor = event.seq;
+        if (this.overflowed) continue;
+        if (gap) {
+          await this.fillFromDatabase(this.feed.matchId, null);
+          continue;
+        }
+        if (this.buffer.length > 0) continue;
+        // The feed already offered balls past this cursor (before this
+        // subscriber was registered): fetch them rather than wait for a gap.
+        const fed = this.feed.lastFetchedSeq;
+        if (fed !== null && fed > this.cursor!) {
+          await this.fillFromDatabase(this.feed.matchId, null);
+          continue;
+        }
+        // Nothing buffered and no await since the last check: switch atomically.
+        this.state = "live";
+        this.feed.subscriberIsLive(this);
       }
-      if (this.overflowed) continue;
-      if (gap) {
-        await this.fillFromDatabase(this.feed.matchId, null);
-        continue;
-      }
-      if (this.buffer.length > 0) continue;
-      // The feed already offered balls past this cursor (before this
-      // subscriber was registered): fetch them rather than wait for a gap.
-      const fed = this.feed.lastFetchedSeq;
-      if (fed !== null && fed > this.cursor!) {
-        await this.fillFromDatabase(this.feed.matchId, null);
-        continue;
-      }
-      // Nothing buffered and no await since the last check: switch atomically.
-      this.state = "live";
-      this.feed.subscriberIsLive(this);
+    } catch (error) {
+      this.fail(error); // before the flag clears: a failed subscriber is closed first
+    } finally {
+      this.syncRunning = false;
     }
   }
 
