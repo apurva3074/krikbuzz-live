@@ -1,0 +1,47 @@
+import type { InningsRoster, OutcomeWeights } from "./simulator.types.js";
+
+/**
+ * Default top-level outcome weights, per 1000 deliveries, loosely modelled
+ * on T20 cricket: about 33% dots, 10% fours, 4.5% sixes, 6% legal-ball
+ * wickets and 4.7% wides or no-balls. How each outcome splits further (run
+ * counts, wicket types, wickets off wides and no-balls) is fixed in
+ * simulator.generator.ts.
+ */
+export const DEFAULT_OUTCOME_WEIGHTS: Readonly<OutcomeWeights> = Object.freeze({
+  dot: 330,
+  single: 320,
+  double: 70,
+  triple: 6,
+  four: 100,
+  six: 45,
+  bye: 8,
+  legBye: 16,
+  wide: 35,
+  noBall: 12,
+  wicket: 58,
+});
+
+export const DEMO_TEAM_SIZE = 11;
+/** Squad slots of the bowling side who bowl (the last five). */
+const DEMO_BOWLER_SLOTS = [7, 8, 9, 10, 11];
+
+/**
+ * Deterministic demo player id, e.g. `team1-p01` for team 1's first player.
+ * There is no player model yet; these ids exist only in delivery data.
+ */
+export function demoPlayerId(team: 1 | 2, slot: number): string {
+  return `team${team}-p${String(slot).padStart(2, "0")}`;
+}
+
+/**
+ * The demo roster for an innings: team 1 bats in odd innings and team 2 in
+ * even ones; the other side's slots 7-11 bowl.
+ */
+export function createDemoRoster(innings: number): InningsRoster {
+  const battingTeam = innings % 2 === 1 ? 1 : 2;
+  const bowlingTeam = battingTeam === 1 ? 2 : 1;
+  return {
+    battingOrder: Array.from({ length: DEMO_TEAM_SIZE }, (_, i) => demoPlayerId(battingTeam, i + 1)),
+    bowlers: DEMO_BOWLER_SLOTS.map((slot) => demoPlayerId(bowlingTeam, slot)),
+  };
+}
