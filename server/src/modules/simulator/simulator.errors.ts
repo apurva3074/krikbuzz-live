@@ -59,6 +59,8 @@ export type SimulatorRepositoryErrorCode =
   | "DUPLICATE_SEQUENCE"
   /** persistDelivery: the delivery, next state and expected seq disagree. */
   | "INVALID_PERSIST_REQUEST"
+  /** A read was asked for with invalid arguments (e.g. loadDeliveriesAfter). */
+  | "INVALID_QUERY"
   /** Any other database failure (constraint, trigger, timeout, connection); see cause. */
   | "DATABASE_ERROR";
 

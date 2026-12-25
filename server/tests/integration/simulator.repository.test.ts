@@ -371,6 +371,7 @@ describe("loadRecoverySnapshot: read-only enforcement", () => {
               },
             },
             $executeRawUnsafe: (query) => tx.$executeRawUnsafe(query),
+            $queryRaw: (query, ...values) => tx.$queryRaw(query, ...values),
           };
           return fn(wrapped);
         }, options),
@@ -401,5 +402,67 @@ describe("updateMatchStatus", () => {
 
   it("reports MATCH_NOT_FOUND for an unknown match", async () => {
     await expectRepositoryError(repo.updateMatchStatus("ghost", "LIVE"), "MATCH_NOT_FOUND");
+  });
+});
+
+describe("loadDeliveriesAfter", () => {
+  const OTHER_ID = "sim-2";
+  const OTHER = simulateMatch({ matchId: OTHER_ID, seed: 8, deliveries: 6 });
+
+  async function seedBoth(count: number): Promise<void> {
+    await seedHistory(count, { reverseInsert: true }); // stored out of seq order
+    await prisma.match.create({
+      data: { id: OTHER_ID, name: "Other", state: { create: toMatchStateUpdateData(OTHER.current, DEMO_INNINGS_CONFIG) } },
+    });
+    await prisma.ball.createMany({ data: OTHER.deliveries.map(toBallCreateData) });
+  }
+
+  it("returns only the match's balls with seq > afterSeq, ascending, mapped to Delivery", async () => {
+    await seedBoth(20);
+    const page = await repo.loadDeliveriesAfter(MATCH_ID, 7, 1_000);
+    expect(page).toEqual(MATCH.deliveries.slice(7, 20)); // seq 8..20, mapped exactly as fromBallRecord does
+    expect(page.every((d) => d.matchId === MATCH_ID)).toBe(true);
+    expect(page[0]!.seq).toBe(8); // strictly greater than afterSeq
+  });
+
+  it("applies the page limit and pages contiguously", async () => {
+    await seedBoth(20);
+    const first = await repo.loadDeliveriesAfter(MATCH_ID, 0, 6);
+    const second = await repo.loadDeliveriesAfter(MATCH_ID, first.at(-1)!.seq, 6);
+    expect(first.map((d) => d.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(second.map((d) => d.seq)).toEqual([7, 8, 9, 10, 11, 12]);
+  });
+
+  it("returns an empty page after the last ball, and for an unknown match", async () => {
+    await seedBoth(20);
+    expect(await repo.loadDeliveriesAfter(MATCH_ID, 20, 10)).toEqual([]);
+    expect(await repo.loadDeliveriesAfter(MATCH_ID, 999, 10)).toEqual([]);
+    expect(await repo.loadDeliveriesAfter("ghost", 0, 10)).toEqual([]);
+  });
+
+  it("rejects invalid arguments with INVALID_QUERY", async () => {
+    await expectRepositoryError(repo.loadDeliveriesAfter("", 0, 10), "INVALID_QUERY");
+    await expectRepositoryError(repo.loadDeliveriesAfter(MATCH_ID, -1, 10), "INVALID_QUERY");
+    await expectRepositoryError(repo.loadDeliveriesAfter(MATCH_ID, 0, 0), "INVALID_QUERY");
+  });
+
+  it("throws on a malformed row in the page instead of skipping it", async () => {
+    await seedHistory(5);
+    const dot = MATCH.deliveries.find((d) => d.seq > 5 && toBallCreateData(d).totalRuns === 0 && d.wicketType === null)!;
+    await prisma.ball.create({ data: { ...toBallCreateData({ ...dot, seq: 6 }), extraType: "BYE" } }); // passes DB CHECKs, not the mapper
+    const error = await rejection(repo.loadDeliveriesAfter(MATCH_ID, 0, 10));
+    expect(error).toBeInstanceOf(SimulatorStateError);
+    expect((error as SimulatorStateError).code).toBe("INVALID_RECORD");
+    // A page that does not reach the bad row still loads.
+    expect(await repo.loadDeliveriesAfter(MATCH_ID, 0, 5)).toEqual(MATCH.deliveries.slice(0, 5));
+  });
+
+  it("does not modify any data", async () => {
+    await seedBoth(10);
+    const before = await prisma.ball.findMany({ orderBy: [{ matchId: "asc" }, { seq: "asc" }] });
+    const stateBefore = await stateRow();
+    await repo.loadDeliveriesAfter(MATCH_ID, 3, 4);
+    expect(await prisma.ball.findMany({ orderBy: [{ matchId: "asc" }, { seq: "asc" }] })).toEqual(before);
+    expect(await stateRow()).toEqual(stateBefore);
   });
 });

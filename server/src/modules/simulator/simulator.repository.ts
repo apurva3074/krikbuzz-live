@@ -11,7 +11,7 @@ import { type Ball, type MatchState, type MatchStatus, Prisma } from "../../gene
 import type { Delivery, InningsConfig, InningsState } from "../scoring/scoring.types.js";
 import { DEMO_INNINGS_CONFIG } from "./simulator.config.js";
 import { SimulatorRepositoryError } from "./simulator.errors.js";
-import { openingInningsState } from "./simulator.innings.js";
+import { INT4_MAX, openingInningsState } from "./simulator.innings.js";
 import {
   type BallCreateData,
   fromBallRecord,
@@ -34,9 +34,15 @@ export interface SimulatorTransactionClient {
   };
   ball: {
     create(args: { data: BallCreateData }): Promise<unknown>;
-    findMany(args: { where: { matchId: string }; orderBy: { seq: "asc" } }): Promise<Ball[]>;
+    findMany(args: {
+      where: { matchId: string; seq?: { gt: number } };
+      orderBy: { seq: "asc" };
+      take?: number;
+    }): Promise<Ball[]>;
   };
   $executeRawUnsafe(query: string): Promise<number>;
+  /** Tagged-template raw SELECT: interpolated values are sent as bind parameters. */
+  $queryRaw<T = unknown>(query: TemplateStringsArray, ...values: unknown[]): Promise<T>;
 }
 
 export interface SimulatorDatabase {
@@ -52,7 +58,32 @@ export interface SimulatorDatabase {
   ): Promise<R>;
 }
 
-/** Interactive-transaction limits for one delivery (two writes). */
+/**
+ * PostgreSQL channel notified, inside persistDelivery's transaction, after
+ * each Ball insert. Delivered to listeners only when that transaction
+ * commits. Fixed: never built from input. (It is also written literally in
+ * the notify query below; a unit test keeps the two in step.)
+ */
+export const BALL_NOTIFICATION_CHANNEL = "krikbuzz_ball";
+
+/** The notification payload: identifies the match and seq, nothing more. */
+export interface BallNotificationPayload {
+  matchId: string;
+  seq: number;
+}
+
+export function ballNotificationPayload(matchId: string, seq: number): string {
+  const payload: BallNotificationPayload = { matchId, seq };
+  return JSON.stringify(payload);
+}
+
+/** PostgreSQL rejects NOTIFY payloads of 8000 bytes or more. */
+const MAX_NOTIFICATION_PAYLOAD_BYTES = 7_999;
+
+/** Largest page loadDeliveriesAfter returns, to bound memory per read. */
+export const MAX_DELIVERY_PAGE_SIZE = 1_000;
+
+/** Interactive-transaction limits for one delivery (two writes and a notify). */
 const PERSIST_TRANSACTION = {
   isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
   maxWait: 5_000,
@@ -105,6 +136,9 @@ function checkPersistRequest({ matchId, expectedLastSeq, delivery, nextState }: 
   if (nextState.matchId !== matchId) problems.push(`next state is for match ${nextState.matchId}`);
   if (delivery.seq !== expectedLastSeq + 1) problems.push(`delivery seq ${delivery.seq} does not follow ${expectedLastSeq}`);
   if (nextState.lastSeq !== delivery.seq) problems.push(`next state lastSeq ${nextState.lastSeq} is not the delivery's seq ${delivery.seq}`);
+  if (Buffer.byteLength(ballNotificationPayload(matchId, delivery.seq), "utf8") > MAX_NOTIFICATION_PAYLOAD_BYTES) {
+    problems.push("matchId is too long for the ball notification payload");
+  }
   if (problems.length > 0) {
     throw new SimulatorRepositoryError("INVALID_PERSIST_REQUEST", `Cannot persist delivery: ${problems.join("; ")}`);
   }
@@ -162,6 +196,11 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
    * first and takes the row lock, so a concurrent writer waits, re-checks
    * `lastSeq` against the committed row (READ COMMITTED) and gets
    * STALE_STATE. Any error rolls back both writes.
+   *
+   * After the Ball insert succeeds, the same transaction notifies
+   * BALL_NOTIFICATION_CHANNEL with {"matchId","seq"}. PostgreSQL delivers
+   * a notification only when its transaction commits, so a rollback, a
+   * stale state or a duplicate seq never notifies anyone.
    */
   async function persistDelivery(params: PersistDeliveryParams): Promise<{ lastSeq: number }> {
     checkPersistRequest(params);
@@ -169,6 +208,7 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
     // Mapper validation (engine, simulator and INTEGER rules) before any I/O.
     const stateData = toMatchStateUpdateData(nextState, DEMO_INNINGS_CONFIG);
     const ballData = toBallCreateData(delivery);
+    const notification = ballNotificationPayload(matchId, delivery.seq);
 
     try {
       await db.$transaction(async (tx) => {
@@ -185,6 +225,10 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
           );
         }
         await tx.ball.create({ data: ballData });
+        // pg_notify returns void, which Prisma cannot deserialize, so it is
+        // called as a row source. The payload is a bind parameter; the
+        // channel is a fixed literal (== BALL_NOTIFICATION_CHANNEL).
+        await tx.$queryRaw`SELECT 1 AS notified FROM pg_notify('krikbuzz_ball', ${notification})`;
       }, PERSIST_TRANSACTION);
     } catch (error) {
       if (error instanceof SimulatorRepositoryError) throw error;
@@ -229,6 +273,38 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
     return { persisted: fromMatchStateRecord(state), deliveries: balls.map(fromBallRecord) };
   }
 
+  /**
+   * Up to `limit` Balls of the match with seq > afterSeq, seq ascending,
+   * each read through fromBallRecord (a malformed row throws its
+   * SimulatorStateError; nothing is skipped). Read-only. Invalid arguments
+   * throw INVALID_QUERY before any database access.
+   */
+  async function loadDeliveriesAfter(matchId: string, afterSeq: number, limit: number): Promise<Delivery[]> {
+    const problems: string[] = [];
+    if (typeof matchId !== "string" || matchId.length === 0) problems.push("matchId must be a non-empty string");
+    if (!Number.isInteger(afterSeq) || afterSeq < 0 || afterSeq > INT4_MAX) {
+      problems.push(`afterSeq must be an integer from 0 to ${INT4_MAX}`);
+    }
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_DELIVERY_PAGE_SIZE) {
+      problems.push(`limit must be an integer from 1 to ${MAX_DELIVERY_PAGE_SIZE}`);
+    }
+    if (problems.length > 0) {
+      throw new SimulatorRepositoryError("INVALID_QUERY", `Cannot load deliveries: ${problems.join("; ")}`);
+    }
+
+    let records;
+    try {
+      records = await db.ball.findMany({
+        where: { matchId, seq: { gt: afterSeq } },
+        orderBy: { seq: "asc" },
+        take: limit,
+      });
+    } catch (error) {
+      throw databaseError(`loading the deliveries of match ${matchId} after seq ${afterSeq}`, error);
+    }
+    return records.map(fromBallRecord);
+  }
+
   /** Sets Match.status. Throws MATCH_NOT_FOUND when the match does not exist. */
   async function updateMatchStatus(matchId: string, status: MatchStatus): Promise<void> {
     let count: number;
@@ -240,7 +316,15 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
     if (count === 0) throw new SimulatorRepositoryError("MATCH_NOT_FOUND", `Match ${matchId} does not exist`);
   }
 
-  return { createMatchWithState, loadState, loadAllDeliveries, persistDelivery, loadRecoverySnapshot, updateMatchStatus };
+  return {
+    createMatchWithState,
+    loadState,
+    loadAllDeliveries,
+    loadDeliveriesAfter,
+    persistDelivery,
+    loadRecoverySnapshot,
+    updateMatchStatus,
+  };
 }
 
 export type SimulatorRepository = ReturnType<typeof createSimulatorRepository>;
