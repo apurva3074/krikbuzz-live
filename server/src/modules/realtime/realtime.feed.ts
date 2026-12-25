@@ -13,6 +13,11 @@
  *   pass. Pages of `pageSize` (<= 500) are read in ascending seq until a
  *   short page; every seq must be lastFetchedSeq + 1 (a gap fails the fetch,
  *   which is retried with bounded backoff, never delivered out of order).
+ * - Failed fetches: database errors are retried indefinitely (capped
+ *   backoff); a gap for at most maxSyncAttempts consecutive fetches; any
+ *   other error (malformed row, serialization, bug) is fatal. A fatal or
+ *   exhausted failure ends every subscriber with "unavailable" (the gateway
+ *   closes with 1011) and closes the feed; the next subscriber starts afresh.
  * - Each ball is serialized once and offered to every subscriber without
  *   waiting for any of them.
  *
@@ -132,6 +137,8 @@ export interface FeedManagerOptions {
   store: FeedStore;
   limits?: Partial<FeedLimits>;
   log?: (message: string) => void;
+  /** Error-level log; defaults to `log` when that is given, else console.error. */
+  logError?: (message: string) => void;
 }
 
 /** One serialized ball, shared by every subscriber of a feed. */
@@ -169,6 +176,23 @@ function describe(error: unknown): string {
 /** Only transient database errors are worth retrying. */
 function isRetryable(error: unknown): boolean {
   return error instanceof SimulatorRepositoryError && error.code === "DATABASE_ERROR";
+}
+
+/**
+ * How a failed feed fetch is handled:
+ * - "transient": a database error; retried with capped backoff, unbounded
+ *   (closing subscribers would not help while PostgreSQL is unreachable);
+ * - "gap": a sequence gap; retried for at most maxSyncAttempts consecutive
+ *   fetches (commits are serialized, so a lasting gap is an integrity fault);
+ * - "fatal": anything else (malformed rows, serialization or query errors,
+ *   bugs); retrying cannot help, so the feed ends its subscribers.
+ */
+type FetchFailure = "transient" | "gap" | "fatal";
+
+function classifyFetchFailure(error: unknown): FetchFailure {
+  if (isRetryable(error)) return "transient";
+  if (error instanceof SequenceGapError) return "gap";
+  return "fatal";
 }
 
 function serialize(delivery: Delivery): FeedEvent {
@@ -504,6 +528,7 @@ class MatchFeed {
     private readonly store: FeedStore,
     private readonly limits: FeedLimits,
     private readonly log: (message: string) => void,
+    private readonly logError: (message: string) => void,
     private readonly onEmpty: (feed: MatchFeed) => void,
   ) {}
 
@@ -553,16 +578,41 @@ class MatchFeed {
     return this.loop;
   }
 
+  /**
+   * A fetch failed permanently: ends every subscriber with "unavailable",
+   * whatever its state (live, loading its snapshot, replaying or syncing),
+   * so none can go live on this feed, and closes the feed. The next
+   * subscription for the match creates a fresh feed. No-op once closed.
+   */
+  fail(error: unknown, why: string): void {
+    if (this.closed) return;
+    this.logError(
+      `feed ${this.matchId} stopped: fetch after seq ${this.lastFetchedSeq} failed permanently ` +
+        `(${describe(error)}; ${why}); closing ${this.subscribers.size} subscriber(s) as unavailable`,
+    );
+    for (const subscriber of [...this.subscribers]) subscriber.end("unavailable");
+    this.close(); // the last removal already closed it, unless there were no subscribers
+  }
+
   private async fetchLoop(): Promise<void> {
     let failures = 0;
+    /** Sequence-gap failures since the last successful fetch. */
+    let gapFailures = 0;
     try {
       do {
         this.fetchRequested = false;
         try {
           await this.fetchAll();
           failures = 0;
+          gapFailures = 0;
         } catch (error) {
           if (this.closed) return;
+          const failure = classifyFetchFailure(error);
+          if (failure === "gap") gapFailures += 1;
+          if (failure === "fatal") return this.fail(error, "not retryable");
+          if (gapFailures >= this.limits.maxSyncAttempts) {
+            return this.fail(error, `${gapFailures} consecutive attempts`);
+          }
           failures += 1;
           const delay = backoff(this.limits, failures);
           this.log(`feed ${this.matchId}: fetch after seq ${this.lastFetchedSeq} failed (${describe(error)}); retrying in ${delay} ms`);
@@ -605,6 +655,7 @@ export function createFeedManager(options: FeedManagerOptions): FeedManager {
     throw new RangeError(`pageSize must be an integer from 1 to ${MAX_FEED_PAGE_SIZE}`);
   }
   const log = (message: string) => (options.log ?? console.log)(`[feed] ${message}`);
+  const logError = (message: string) => (options.logError ?? options.log ?? console.error)(`[feed] ERROR: ${message}`);
   const feeds = new Map<string, MatchFeed>();
   const closedFeeds = new Set<MatchFeed>();
   let stopped = false;
@@ -624,7 +675,7 @@ export function createFeedManager(options: FeedManagerOptions): FeedManager {
       }
       let feed = feeds.get(matchId);
       if (feed === undefined) {
-        feed = new MatchFeed(matchId, options.store, limits, log, onEmpty);
+        feed = new MatchFeed(matchId, options.store, limits, log, logError, onEmpty);
         feeds.set(matchId, feed);
       }
       const subscriber = new Subscriber(feed, since, sink, limits, options.store, log);

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ZodError } from "zod";
 import {
   createFeedManager,
   type FeedLimits,
@@ -9,7 +10,7 @@ import {
 } from "../../src/modules/realtime/realtime.feed.js";
 import type { Delivery } from "../../src/modules/scoring/scoring.types.js";
 import { DEMO_INNINGS_CONFIG } from "../../src/modules/simulator/simulator.config.js";
-import { SimulatorRepositoryError } from "../../src/modules/simulator/simulator.errors.js";
+import { SimulatorRepositoryError, SimulatorStateError } from "../../src/modules/simulator/simulator.errors.js";
 import type { MatchSnapshot } from "../../src/modules/simulator/simulator.repository.js";
 import { simulateMatch } from "../support/simulated-match.js";
 
@@ -23,6 +24,8 @@ class FakeStore implements FeedStore {
   activeDeliveryCalls = 0;
   maxActiveDeliveryCalls = 0;
   hidden = new Set<number>();
+  /** Seqs returned corrupted (runsBat -1), so serializing them fails. */
+  corrupt = new Set<number>();
   beforeDeliveries: ((after: number) => Promise<void> | void) | null = null;
   beforeSnapshot: (() => Promise<void> | void) | null = null;
   /** Runs once the snapshot has been read (e.g. to commit balls right after it). */
@@ -42,7 +45,8 @@ class FakeStore implements FeedStore {
       return MATCH.deliveries
         .slice(0, this.visible)
         .filter((d) => d.seq > after && !this.hidden.has(d.seq))
-        .slice(0, limit);
+        .slice(0, limit)
+        .map((d) => (this.corrupt.has(d.seq) ? { ...d, runsBat: -1 } : d));
     } finally {
       this.activeDeliveryCalls -= 1;
     }
@@ -618,5 +622,177 @@ describe("live -> syncing transitions while a sync loop is ending (H1)", () => {
     }
     await expectDeliversThroughTen(sink, sub, "ball");
     expect(sink.types().filter((t) => t === "resumed")).toHaveLength(1);
+  });
+});
+
+describe("feed fetch failures (H2)", () => {
+  /** A live subscriber at seq 2. */
+  async function liveAtTwo(): Promise<{ sink: FakeSink; sub: ReturnType<FeedManager["subscribe"]> }> {
+    store.commit(2);
+    const sink = new FakeSink();
+    const sub = manager.subscribe({ matchId: "demo", since: null, sink });
+    await flush();
+    expect(sub.state).toBe("live");
+    store.deliveryCalls.length = 0; // count only the fetches that follow
+    return { sink, sub };
+  }
+
+  /** Feed fetches after seq 2 throw `error` (subscribers' own reads are unaffected). */
+  function failFeedFetchesWith(error: () => Error): void {
+    store.beforeDeliveries = (after) => {
+      if (after >= 2) throw error();
+    };
+  }
+
+  /** The fatal-failure log line (not the retry logs, which may name DATABASE_ERROR). */
+  const FATAL_LOG = /\[feed\] ERROR: feed demo /;
+
+  const feedCalls = () => store.deliveryCalls.filter((c) => c.after === 2).length;
+
+  /** After a fatal failure: closed, cleaned up, nothing more delivered, no timers. */
+  async function expectFeedTerminated(sink: FakeSink, sub: ReturnType<FeedManager["subscribe"]>): Promise<void> {
+    await expect(sub.closed).resolves.toBe("unavailable");
+    expect(sink.closedWith).toBe("unavailable");
+    expect(manager.stats()).toEqual([]);
+    expect(logs.some((l) => FATAL_LOG.test(l))).toBe(true);
+    const sent = sink.messages.length;
+    store.beforeDeliveries = null;
+    await commitAndNotify(2);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sink.messages).toHaveLength(sent); // nothing after the failure
+    expect(vi.getTimerCount()).toBe(0);
+  }
+
+  it.each([
+    ["a SimulatorStateError (malformed row)", () => new SimulatorStateError("INVALID_RECORD", "malformed ball")],
+    ["a ZodError", () => new ZodError([])],
+    ["an INVALID_QUERY", () => new SimulatorRepositoryError("INVALID_QUERY", "bad arguments")],
+    ["an unexpected error", () => new TypeError("bug")],
+  ])("terminates every subscriber on %s after exactly one attempt", async (_label, error) => {
+    const { sink, sub } = await liveAtTwo();
+    failFeedFetchesWith(error);
+    await commitAndNotify(1);
+    expect(feedCalls()).toBe(1);
+    await expectFeedTerminated(sink, sub);
+  });
+
+  it("terminates on a persisted ball that cannot be serialized", async () => {
+    const { sink, sub } = await liveAtTwo();
+    store.corrupt.add(3);
+    await commitAndNotify(1);
+    expect(feedCalls()).toBe(1);
+    expect(sink.balls()).toEqual([]);
+    store.corrupt.clear();
+    await expectFeedTerminated(sink, sub);
+  });
+
+  it("retries a persistent sequence gap maxSyncAttempts times, then terminates", async () => {
+    const { sink, sub } = await liveAtTwo();
+    store.hidden.add(4); // the page reads 3, 5: a gap at 4
+    await commitAndNotify(3);
+    await vi.advanceTimersByTimeAsync(500 + 1_000 + 2_000 + 4_000 - 1);
+    expect(feedCalls()).toBe(4);
+    expect(sub.state).toBe("live"); // still retrying
+    await vi.advanceTimersByTimeAsync(1);
+    expect(feedCalls()).toBe(5); // DEFAULT maxSyncAttempts
+    expect(sink.balls()).toEqual([]); // nothing past the gap, ever
+    store.hidden.clear();
+    await expectFeedTerminated(sink, sub);
+  });
+
+  it("resets the consecutive gap count after a successful fetch", async () => {
+    setUp({ maxSyncAttempts: 3 });
+    const { sink, sub } = await liveAtTwo();
+    for (const first of [3, 6]) {
+      store.hidden.add(first + 1);
+      await commitAndNotify(3); // gap: attempt 1 fails
+      await vi.advanceTimersByTimeAsync(500); // attempt 2 fails
+      store.hidden.clear();
+      await vi.advanceTimersByTimeAsync(1_000); // attempt 3 succeeds
+      expect(sink.balls().at(-1)).toBe(first + 2);
+    }
+    expect(sink.balls()).toEqual(range(3, 8));
+    expect(sub.state).toBe("live");
+    expect(sink.closedWith).toBeNull();
+  });
+
+  it("keeps retrying a persistent DATABASE_ERROR (capped backoff), then recovers", async () => {
+    const { sink, sub } = await liveAtTwo();
+    failFeedFetchesWith(() => new SimulatorRepositoryError("DATABASE_ERROR", "connection refused"));
+    await commitAndNotify(2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sub.state).toBe("live");
+    expect(sink.closedWith).toBeNull();
+    const delays = logs.filter((l) => l.includes("retrying in")).map((l) => Number(/in (\d+) ms/.exec(l)![1]));
+    expect(delays.length).toBeGreaterThan(5);
+    expect(Math.max(...delays)).toBe(10_000); // capped
+    store.beforeDeliveries = null;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(sink.balls()).toEqual([3, 4]);
+    expect(sub.state).toBe("live");
+  });
+
+  it("terminates subscribers in every state, and none goes live afterwards", async () => {
+    const { sink: liveSink, sub: live } = await liveAtTwo();
+    let releaseSnapshot!: () => void;
+    store.beforeSnapshot = () => new Promise<void>((resolve) => (releaseSnapshot = resolve));
+    const startingSink = new FakeSink();
+    const starting = manager.subscribe({ matchId: "demo", since: null, sink: startingSink }); // blocked in its snapshot
+    await flush();
+    store.beforeSnapshot = null;
+    let releaseReplay!: () => void;
+    store.beforeDeliveries = (after) => {
+      if (after === 0) return new Promise<void>((resolve) => (releaseReplay = resolve)); // the replay of (0, 2]
+      if (after >= 2) throw new SimulatorStateError("INVALID_RECORD", "malformed ball");
+    };
+    const replayingSink = new FakeSink();
+    const replaying = manager.subscribe({ matchId: "demo", since: 0, sink: replayingSink }); // blocked mid-replay
+    await flush();
+    expect([live.state, starting.state, replaying.state]).toEqual(["live", "starting", "starting"]);
+
+    await commitAndNotify(1); // the feed's fetch fails fatally
+    for (const sub of [live, starting, replaying]) await expect(sub.closed).resolves.toBe("unavailable");
+    for (const sink of [liveSink, startingSink, replayingSink]) expect(sink.closedWith).toBe("unavailable");
+
+    releaseSnapshot();
+    releaseReplay();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect([live.state, starting.state, replaying.state]).toEqual(["closed", "closed", "closed"]);
+    expect(startingSink.messages).toEqual([]);
+    expect(replayingSink.messages).toEqual([]);
+    expect(manager.stats()).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("serves a new subscription from a fresh, healthy feed after a fatal failure", async () => {
+    const { sub } = await liveAtTwo();
+    failFeedFetchesWith(() => new SimulatorStateError("INVALID_RECORD", "malformed ball"));
+    await commitAndNotify(1);
+    await expect(sub.closed).resolves.toBe("unavailable");
+    store.beforeDeliveries = null;
+
+    const sink = new FakeSink();
+    const fresh = manager.subscribe({ matchId: "demo", since: null, sink });
+    await flush();
+    expect(sink.messages[0]).toMatchObject({ type: "ready", lastSeq: 3 });
+    await commitAndNotify(2);
+    expect(sink.balls()).toEqual([4, 5]);
+    expect(fresh.state).toBe("live");
+    expect(manager.stats()).toEqual([{ matchId: "demo", lastFetchedSeq: 5, subscribers: 1, fetching: false }]);
+  });
+
+  it.each([
+    ["a DATABASE_ERROR", () => failFeedFetchesWith(() => new SimulatorRepositoryError("DATABASE_ERROR", "down"))],
+    ["a sequence gap", () => store.hidden.add(4)],
+  ])("stop() during the retry backoff of %s still ends with 'shutdown'", async (_label, induce) => {
+    const { sink, sub } = await liveAtTwo();
+    induce();
+    await commitAndNotify(3);
+    expect(logs.some((l) => l.includes("retrying in"))).toBe(true);
+    await manager.stop();
+    await expect(sub.closed).resolves.toBe("shutdown");
+    expect(sink.closedWith).toBe("shutdown");
+    expect(logs.some((l) => FATAL_LOG.test(l))).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
