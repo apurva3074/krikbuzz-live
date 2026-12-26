@@ -4,7 +4,11 @@ import { SimulatorRepositoryError } from "../../src/modules/simulator/simulator.
 import { openingInningsState } from "../../src/modules/simulator/simulator.innings.js";
 import { toBallCreateData, toMatchStateUpdateData } from "../../src/modules/simulator/simulator.mappers.js";
 import type { SimulatorStore } from "../../src/modules/simulator/simulator.orchestrator.js";
-import type { PersistDeliveryParams, RecoverySnapshot } from "../../src/modules/simulator/simulator.repository.js";
+import {
+  type PersistDeliveryParams,
+  RECOVERY_PAGE_SIZE,
+  type RecoveryHistoryVisitor,
+} from "../../src/modules/simulator/simulator.repository.js";
 
 /**
  * In-memory stand-in for the simulator repository with the same contract:
@@ -24,6 +28,12 @@ export class MemorySimulatorStore implements SimulatorStore {
   /** Runs after a persist was applied, before it returns; may throw (ambiguous commit). */
   afterPersist: ((params: PersistDeliveryParams) => Promise<void> | void) | null = null;
   beforeSnapshot: (() => Promise<void> | void) | null = null;
+  /** Balls per page of readRecoveryHistory (the repository's page size by default). */
+  recoveryPageSize = RECOVERY_PAGE_SIZE;
+  /** Pages handed to recovery visitors, by size, in order. */
+  readonly recoveryPages: number[] = [];
+  /** Runs after each recovery page was handed over (e.g. to lose leadership mid-read). */
+  afterRecoveryPage: ((pageIndex: number) => void) | null = null;
   /** Runs before a match is created; may delay or throw. */
   beforeCreate: (() => Promise<void> | void) | null = null;
 
@@ -35,15 +45,26 @@ export class MemorySimulatorStore implements SimulatorStore {
     return this;
   }
 
-  async loadRecoverySnapshot(matchId: string): Promise<RecoverySnapshot | null> {
+  /** The repository's recovery read: the state, then every ball in pages (not filtered by lastSeq), from one snapshot. */
+  async readRecoveryHistory(matchId: string, visitor: RecoveryHistoryVisitor): Promise<"read" | null> {
     this.calls.snapshot += 1;
     await this.beforeSnapshot?.();
-    const balls = this.balls.filter((b) => b.matchId === matchId).sort((a, b) => a.seq - b.seq);
-    if (this.state === null) {
+    // One consistent view: copied before any page is handed over.
+    const balls = structuredClone(this.balls.filter((b) => b.matchId === matchId).sort((a, b) => a.seq - b.seq));
+    const state = structuredClone(this.state);
+    if (state === null) {
       if (balls.length === 0) return null;
       throw new SimulatorRepositoryError("MATCH_STATE_NOT_FOUND", `Match ${matchId} has ${balls.length} Ball rows but no MatchState`);
     }
-    return structuredClone({ persisted: { state: this.state, config: { ...DEMO_INNINGS_CONFIG } }, deliveries: balls });
+    visitor.start({ state, config: { ...DEMO_INNINGS_CONFIG } });
+    for (let i = 0, index = 0; i < balls.length; i += this.recoveryPageSize, index += 1) {
+      const page = balls.slice(i, i + this.recoveryPageSize);
+      this.recoveryPages.push(page.length);
+      const more = visitor.page(page);
+      this.afterRecoveryPage?.(index);
+      if (!more) break;
+    }
+    return "read";
   }
 
   async createMatchWithState(params: { matchId: string; name: string }): Promise<InningsState> {

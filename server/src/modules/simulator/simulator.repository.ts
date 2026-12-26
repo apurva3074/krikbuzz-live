@@ -187,12 +187,33 @@ export interface PersistedState {
   config: InningsConfig;
 }
 
-/** MatchState and every Ball of a match, read from one database snapshot. */
-export interface RecoverySnapshot {
-  persisted: PersistedState;
-  /** All Ball rows, seq ascending, not filtered by MatchState.lastSeq. */
-  deliveries: Delivery[];
+/** Balls per page of the recovery read (the largest page any delivery read returns). */
+export const RECOVERY_PAGE_SIZE = MAX_DELIVERY_PAGE_SIZE;
+
+/** What readRecoveryHistory hands over, in order, from one database snapshot. */
+export interface RecoveryHistoryVisitor {
+  /** The persisted MatchState and config (from the recovery head), before any Ball is read. */
+  start(persisted: PersistedState): void;
+  /**
+   * The next page: 1 to RECOVERY_PAGE_SIZE balls, seq ascending, continuing
+   * the previous page, NOT filtered by MatchState.lastSeq. Return false to
+   * stop reading (verification failed, or leadership was lost).
+   */
+  page(deliveries: Delivery[]): boolean;
 }
+
+/** An error raised by a mapper or the visitor inside the recovery read: rethrown unchanged. */
+class PassThrough {
+  constructor(readonly error: unknown) {}
+}
+
+const passThrough = <T>(run: () => T): T => {
+  try {
+    return run();
+  } catch (error) {
+    throw new PassThrough(error);
+  }
+};
 
 /**
  * A match's current state as one consistent read: the Match identity and
@@ -278,7 +299,7 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
   /**
    * Every Ball of the match, seq ascending. A malformed row throws the
    * mapper's SimulatorStateError; nothing is skipped. Not read in the same
-   * snapshot as the state: use loadRecoverySnapshot for that.
+   * snapshot as the state: use readRecoveryHistory for that.
    */
   async function loadAllDeliveries(matchId: string): Promise<Delivery[]> {
     let records;
@@ -342,37 +363,64 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
   }
 
   /**
-   * MatchState and every Ball of the match from one REPEATABLE READ, READ
-   * ONLY transaction: PostgreSQL takes the snapshot at the first query (the
-   * single-statement recovery head), so deliveries committed meanwhile are
-   * invisible to every read. Balls are not filtered by lastSeq, so recovery
-   * can detect unexpected extra rows. Returns null only when the match has
-   * neither a MatchState nor any Ball; Ball history without a MatchState
-   * throws MATCH_STATE_NOT_FOUND (no Ball is read in either case).
+   * Streams the match's persisted state and every Ball to `visitor`, from
+   * ONE REPEATABLE READ, READ ONLY transaction: PostgreSQL takes the snapshot
+   * at its first query (the single-statement recovery head), so every page
+   * sees the same database state, and deliveries committed meanwhile are
+   * invisible to all of them. The application role can bypass the Ball
+   * append-only trigger, so this one-snapshot guarantee is required: pages
+   * are never read in separate transactions.
+   *
+   * Balls arrive in keyset pages of at most RECOVERY_PAGE_SIZE, seq
+   * ascending, until the history ends (not filtered by lastSeq, so recovery
+   * can detect unexpected extra rows) or the visitor returns false. Only one
+   * page is held at a time. Mapper and visitor errors are rethrown unchanged
+   * after the transaction rolls back.
+   *
+   * Returns null only when the match has neither a MatchState nor any Ball;
+   * Ball history without a MatchState throws MATCH_STATE_NOT_FOUND (no Ball
+   * is read in either case).
+   *
+   * Limitation: the transaction still has SNAPSHOT_TRANSACTION's 120 s
+   * timeout, and its duration grows with the history; paging bounds memory,
+   * not the transaction.
    */
-  async function loadRecoverySnapshot(matchId: string): Promise<RecoverySnapshot | null> {
-    let records;
+  async function readRecoveryHistory(matchId: string, visitor: RecoveryHistoryVisitor): Promise<"read" | null> {
+    let outcome: "read" | null | { ballsWithoutState: number };
     try {
-      records = await db.$transaction(async (tx) => {
+      outcome = await db.$transaction(async (tx) => {
         // Must precede every query of the transaction.
         await tx.$executeRawUnsafe("SET TRANSACTION READ ONLY");
         const head = await readRecoveryHead(tx, matchId);
-        if (head.state === null) return { head, balls: [] };
-        const balls = await tx.ball.findMany({ where: { matchId }, orderBy: { seq: "asc" } });
-        return { head, balls };
+        if (head.state === null) return head.ballsWithoutState ? { ballsWithoutState: head.ballsWithoutState } : null;
+        const state = head.state;
+        passThrough(() => visitor.start(fromMatchStateRecord(state)));
+        let after = 0;
+        for (;;) {
+          const rows = await tx.ball.findMany({
+            where: { matchId, seq: { gt: after } },
+            orderBy: { seq: "asc" },
+            take: RECOVERY_PAGE_SIZE,
+          });
+          if (rows.length === 0) break;
+          const page = passThrough(() => rows.map(fromBallRecord));
+          if (!passThrough(() => visitor.page(page))) break;
+          if (rows.length < RECOVERY_PAGE_SIZE) break;
+          after = rows[rows.length - 1]!.seq;
+        }
+        return "read" as const;
       }, SNAPSHOT_TRANSACTION);
     } catch (error) {
-      throw databaseError(`reading the recovery snapshot of match ${matchId}`, error);
+      if (error instanceof PassThrough) throw error.error;
+      throw databaseError(`reading the recovery history of match ${matchId}`, error);
     }
-    const { head, balls } = records;
-    if (head.state === null) {
-      if (!head.ballsWithoutState) return null;
+    if (outcome !== null && typeof outcome === "object") {
       throw new SimulatorRepositoryError(
         "MATCH_STATE_NOT_FOUND",
-        `Match ${matchId} has ${head.ballsWithoutState} Ball rows but no MatchState`,
+        `Match ${matchId} has ${outcome.ballsWithoutState} Ball rows but no MatchState`,
       );
     }
-    return { persisted: fromMatchStateRecord(head.state), deliveries: balls.map(fromBallRecord) };
+    return outcome;
   }
 
   /**
@@ -486,7 +534,7 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
     loadAllDeliveries,
     loadDeliveriesAfter,
     persistDelivery,
-    loadRecoverySnapshot,
+    readRecoveryHistory,
     loadMatchSnapshot,
     updateMatchStatus,
   };

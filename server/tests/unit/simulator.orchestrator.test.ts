@@ -570,7 +570,7 @@ describe("leadership cancellation during startup recovery", () => {
     return {
       calls,
       store: {
-        loadRecoverySnapshot: (id) => (record("loadRecoverySnapshot"), store.loadRecoverySnapshot(id)),
+        readRecoveryHistory: (id, visitor) => (record("readRecoveryHistory"), store.readRecoveryHistory(id, visitor)),
         createMatchWithState: (p) => (record("createMatchWithState"), store.createMatchWithState(p)),
         updateMatchStatus: (id, st) => (record("updateMatchStatus"), store.updateMatchStatus(id, st)),
         persistDelivery: (p) => (record("persistDelivery"), store.persistDelivery(p)),
@@ -616,7 +616,7 @@ describe("leadership cancellation during startup recovery", () => {
     const store = new MemorySimulatorStore();
     const result = await runUntilDone(store, { hook: (abort) => (store.beforeSnapshot = abort) });
 
-    expect(result.calls.map((c) => c.method)).toEqual(["loadRecoverySnapshot"]);
+    expect(result.calls.map((c) => c.method)).toEqual(["readRecoveryHistory"]);
     expect(store.calls.create).toBe(0);
     expect(store.matchExists).toBe(false);
     expect(result.logs.some((l) => l.includes("after loading the snapshot"))).toBe(true);
@@ -628,7 +628,7 @@ describe("leadership cancellation during startup recovery", () => {
     const store = new MemorySimulatorStore().seed(state, deliveries);
     const result = await runUntilDone(store, { hook: (abort) => (store.beforeSnapshot = abort) });
 
-    expect(result.calls.map((c) => c.method)).toEqual(["loadRecoverySnapshot"]);
+    expect(result.calls.map((c) => c.method)).toEqual(["readRecoveryHistory"]);
     expect(store.calls.status).toBe(0);
     expect(store.status).toBe("UPCOMING");
     expectCancelledCleanly(result, store);
@@ -638,7 +638,7 @@ describe("leadership cancellation during startup recovery", () => {
     const store = new MemorySimulatorStore();
     const result = await runUntilDone(store, { log: /has no state and no balls: creating it/ });
 
-    expect(result.calls.map((c) => c.method)).toEqual(["loadRecoverySnapshot"]);
+    expect(result.calls.map((c) => c.method)).toEqual(["readRecoveryHistory"]);
     expect(store.calls.create).toBe(0);
     expect(store.matchExists).toBe(false);
     expect(result.logs.some((l) => l.includes("before creating the match"))).toBe(true);
@@ -650,7 +650,7 @@ describe("leadership cancellation during startup recovery", () => {
     const result = await runUntilDone(store, { hook: (abort) => (store.beforeCreate = abort) });
 
     // The creation already started completes; nothing follows it.
-    expect(result.calls.map((c) => c.method)).toEqual(["loadRecoverySnapshot", "createMatchWithState"]);
+    expect(result.calls.map((c) => c.method)).toEqual(["readRecoveryHistory", "createMatchWithState"]);
     expect(store.matchExists).toBe(true);
     expect(store.calls.status).toBe(0);
     expect(store.status).toBe("UPCOMING");
@@ -667,7 +667,7 @@ describe("leadership cancellation during startup recovery", () => {
           throw new SimulatorRepositoryError("DATABASE_ERROR", "connection dropped");
         }),
     });
-    expect(result.calls.map((c) => c.method)).toEqual(["loadRecoverySnapshot", "createMatchWithState"]);
+    expect(result.calls.map((c) => c.method)).toEqual(["readRecoveryHistory", "createMatchWithState"]);
     expect(result.logs.some((l) => /after an in-flight operation failed/.test(l))).toBe(true);
     expectCancelledCleanly(result, store);
   });
@@ -677,7 +677,7 @@ describe("leadership cancellation during startup recovery", () => {
     const store = new MemorySimulatorStore().seed(state, deliveries);
     const result = await runUntilDone(store, { log: /recovered "demo" from 20 balls/ });
 
-    expect(result.calls.map((c) => c.method)).toEqual(["loadRecoverySnapshot"]);
+    expect(result.calls.map((c) => c.method)).toEqual(["readRecoveryHistory"]);
     expect(store.calls.status).toBe(0);
     expect(store.status).toBe("UPCOMING");
     expect(result.logs.some((l) => l.includes("before marking the match LIVE"))).toBe(true);
@@ -688,7 +688,7 @@ describe("leadership cancellation during startup recovery", () => {
     const store = new MemorySimulatorStore();
     const result = await runUntilDone(store, { log: /created match "demo"/ });
 
-    expect(result.calls.map((c) => c.method)).toEqual(["loadRecoverySnapshot", "createMatchWithState"]);
+    expect(result.calls.map((c) => c.method)).toEqual(["readRecoveryHistory", "createMatchWithState"]);
     expect(store.calls.status).toBe(0);
     expectCancelledCleanly(result, store);
   });
@@ -702,7 +702,7 @@ describe("leadership cancellation during startup recovery", () => {
           abort();
         }),
     });
-    expect(result.calls.map((c) => c.method)).toEqual(["loadRecoverySnapshot", "createMatchWithState"]);
+    expect(result.calls.map((c) => c.method)).toEqual(["readRecoveryHistory", "createMatchWithState"]);
     expect(store.calls.snapshot).toBe(1);
     expect(result.logs.some((l) => l.includes("after a duplicate creation attempt"))).toBe(true);
     expectCancelledCleanly(result, store);
@@ -715,7 +715,7 @@ describe("leadership cancellation during startup recovery", () => {
     const orchestrator = createSimulatorOrchestrator({ repository: recorded.store, random: createSeededRandom(1), log: () => {} });
     const done = orchestrator.run(controller.signal);
     await vi.advanceTimersByTimeAsync(0);
-    expect(recorded.calls.map((c) => c.method)).toEqual(["loadRecoverySnapshot", "createMatchWithState", "updateMatchStatus"]);
+    expect(recorded.calls.map((c) => c.method)).toEqual(["readRecoveryHistory", "createMatchWithState", "updateMatchStatus"]);
     expect(store.status).toBe("LIVE");
     controller.abort();
     await done;
@@ -753,6 +753,110 @@ describe("retry jitter and pool exhaustion (M3)", () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(run.orchestrator.status).toBe("running");
     expect(run.logs.filter((l) => l.includes("POOL_EXHAUSTED") && l.includes("reloading in"))).toHaveLength(2);
+    await stop(run);
+    expectContinuousHistory(store);
+  });
+});
+
+describe("paginated startup recovery (M3b A2)", () => {
+  /** A run on `store` whose signal the test controls. */
+  function controlledRun(store: MemorySimulatorStore) {
+    const controller = new AbortController();
+    const logs: string[] = [];
+    const orchestrator = createSimulatorOrchestrator({ repository: store, random: createSeededRandom(3), log: (line) => logs.push(line) });
+    const done = orchestrator.run(controller.signal);
+    return { orchestrator, controller, done, logs };
+  }
+
+  it("verifies a long history in pages of at most 1000 balls and resumes from it", async () => {
+    const { state, deliveries } = persistedMatch(2_500);
+    const store = new MemorySimulatorStore().seed(state, deliveries);
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(TICK);
+    expect(store.recoveryPages).toEqual([1_000, 1_000, 500]);
+    expect(run.orchestrator.status).toBe("running");
+    expect(run.logs.some((l) => l.includes('recovered "demo" from 2500 balls'))).toBe(true);
+    expect(store.balls.at(-1)!.seq).toBe(2_501);
+    await stop(run);
+    expectContinuousHistory(store);
+  });
+
+  it("halts on corruption in a later page without writing, and reads no page after it", async () => {
+    const { state, deliveries } = persistedMatch(50);
+    const store = new MemorySimulatorStore().seed(state, deliveries);
+    store.recoveryPageSize = 10;
+    store.balls[36] = { ...store.balls[36]!, runsAfter: store.balls[36]!.runsAfter + 7 }; // ball 37, page 4
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(TICK * 4);
+    expect(run.orchestrator.status).toBe("halted");
+    expect(run.orchestrator.haltReason).toMatch(/DELIVERY_TOTALS_MISMATCH at seq 37/);
+    expect(store.recoveryPages).toEqual([10, 10, 10, 10]); // page 5 never handed over
+    expect(store.calls.persist).toBe(0);
+    expect(store.calls.status).toBe(0); // not marked LIVE
+    await stop(run);
+  });
+
+  it("halts with STATE_MISMATCH for an extra row beyond lastSeq in the last page", async () => {
+    const { state, deliveries } = persistedMatch(31);
+    const store = new MemorySimulatorStore().seed(persistedMatch(30).state, deliveries); // 31 balls, state at 30
+    store.recoveryPageSize = 10;
+    expect(state.lastSeq).toBe(31);
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(TICK * 4);
+    expect(run.orchestrator.status).toBe("halted");
+    expect(run.orchestrator.haltReason).toMatch(/STATE_MISMATCH/);
+    expect(store.recoveryPages).toEqual([10, 10, 10, 1]);
+    expect(store.calls.persist).toBe(0);
+    await stop(run);
+  });
+
+  it("halts with SEQUENCE_GAP for a missing ball across a page boundary", async () => {
+    const { state, deliveries } = persistedMatch(40);
+    const store = new MemorySimulatorStore().seed(state, deliveries.filter((d) => d.seq !== 21)); // first ball of page 3
+    store.recoveryPageSize = 10;
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(TICK * 4);
+    expect(run.orchestrator.haltReason).toMatch(/SEQUENCE_GAP at seq 21/);
+    expect(store.calls.persist).toBe(0);
+    await stop(run);
+  });
+
+  it("stops reading pages once leadership is lost, writes nothing and cancels cleanly", async () => {
+    const { state, deliveries } = persistedMatch(50);
+    const store = new MemorySimulatorStore().seed(state, deliveries);
+    store.recoveryPageSize = 10;
+    const run = controlledRun(store);
+    store.afterRecoveryPage = (index) => {
+      if (index === 1) run.controller.abort(); // lost while page 2 was being verified
+    };
+    await vi.advanceTimersByTimeAsync(TICK * 4);
+    await run.done;
+    expect(store.recoveryPages).toEqual([10, 10, 10]); // the next page was refused at once
+    expect(run.orchestrator.status).toBe("stopped");
+    expect(run.orchestrator.haltReason).toBeNull();
+    expect(run.logs.some((l) => l.includes("leadership lost during recovery after loading the snapshot"))).toBe(true);
+    expect(run.logs.some((l) => l.includes("HALTED") || l.includes("recovered"))).toBe(false);
+    expect(store.calls.persist).toBe(0);
+    expect(store.calls.status).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("re-verifies the full history in pages after a failed persist, as before", async () => {
+    const { state, deliveries } = persistedMatch(25);
+    const store = new MemorySimulatorStore().seed(state, deliveries);
+    store.recoveryPageSize = 10;
+    let fail = true;
+    store.beforePersist = () => {
+      if (fail) {
+        fail = false;
+        throw new SimulatorRepositoryError("DATABASE_ERROR", "connection lost");
+      }
+    };
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(TICK + 1_000);
+    expect(store.recoveryPages).toEqual([10, 10, 5, 10, 10, 5]); // startup, then the whole history again
+    await vi.advanceTimersByTimeAsync(TICK);
+    expect(store.balls.at(-1)!.seq).toBe(26);
     await stop(run);
     expectContinuousHistory(store);
   });

@@ -4,10 +4,14 @@
  * callback; it returns once `signal` aborts.
  *
  * Flow per leadership term:
- *   1. Recover: read one consistent snapshot, verify it with recoverMatchState
- *      (full history), or create the demo match if it has no state and no
- *      balls; then mark the match LIVE. Inconsistent or unreadable history
- *      halts the simulator without writing anything.
+ *   1. Recover: stream the state and the full history from one consistent
+ *      read-only snapshot in pages, verifying it page by page (the checks of
+ *      recoverMatchState; only the running state is kept, and leadership is
+ *      checked after every page), or create the demo match if it has no
+ *      state and no balls; then mark the match LIVE. Inconsistent or
+ *      unreadable history halts the simulator without writing anything.
+ *      The read is one transaction with a 120 s timeout whose duration grows
+ *      with the history: paging bounds memory, not the transaction.
  *   2. Tick every 2.5 s start-to-start (never overlapping): generate a
  *      delivery, apply it with the scoring engine, move to the next innings
  *      if it ended, persist delivery + next state atomically (compare-and-
@@ -27,14 +31,14 @@ import { createDemoRoster, DEMO_INNINGS_CONFIG, DEMO_MATCH_ID, DEMO_MATCH_NAME }
 import { DeliveryGeneratorError, SimulatorRepositoryError, SimulatorStateError } from "./simulator.errors.js";
 import { generateDelivery } from "./simulator.generator.js";
 import { nextInningsState } from "./simulator.innings.js";
-import { recoverMatchState } from "./simulator.recovery.js";
+import { createHistoryVerifier, type HistoryVerifier } from "./simulator.recovery.js";
 import type { SimulatorRepository } from "./simulator.repository.js";
 import type { RandomFn } from "./simulator.types.js";
 
 /** The repository calls the orchestrator needs. */
 export type SimulatorStore = Pick<
   SimulatorRepository,
-  "loadRecoverySnapshot" | "createMatchWithState" | "persistDelivery" | "updateMatchStatus"
+  "readRecoveryHistory" | "createMatchWithState" | "persistDelivery" | "updateMatchStatus"
 >;
 
 export interface OrchestratorTiming {
@@ -201,9 +205,17 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
    * operation and before every write), or a throw.
    */
   async function loadVerifiedState(signal: AbortSignal): Promise<InningsState | "retry" | "cancelled"> {
-    const snapshot = await repository.loadRecoverySnapshot(matchId);
+    let verifier: HistoryVerifier | null = null;
+    const read = await repository.readRecoveryHistory(matchId, {
+      start: (persisted) => {
+        verifier = createHistoryVerifier(persisted);
+      },
+      // Leadership is checked after every page: once lost, stop reading
+      // (the read-only transaction then simply ends) and cancel below.
+      page: (deliveries) => !signal.aborted && verifier!.addPage(deliveries),
+    });
     if (signal.aborted) return cancelled("after loading the snapshot");
-    if (snapshot === null) {
+    if (read === null) {
       log(`match "${matchId}" has no state and no balls: creating it`);
       if (signal.aborted) return cancelled("before creating the match");
       try {
@@ -215,7 +227,8 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
         if (!(error instanceof SimulatorRepositoryError && error.code === "MATCH_ALREADY_EXISTS")) throw error;
         if (signal.aborted) return cancelled("after a duplicate creation attempt");
         // Created meanwhile, or a Match row without state: look again, never create twice.
-        const again = await repository.loadRecoverySnapshot(matchId);
+        // Only whether a state exists matters here: stop at the first page.
+        const again = await repository.readRecoveryHistory(matchId, { start: () => {}, page: () => false });
         if (signal.aborted) return cancelled("after reloading the snapshot");
         if (again === null) {
           throw new SimulatorHalt(`match "${matchId}" exists without a MatchState; refusing to create a second match`, {
@@ -225,7 +238,9 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
         return "retry";
       }
     }
-    const result = recoverMatchState(snapshot);
+    const checked = verifier as HistoryVerifier | null;
+    if (checked === null) throw new SimulatorHalt(`recovery of "${matchId}" read no MatchState`);
+    const result = checked.finish();
     if (result.status === "failed") {
       const { code, seq, message, differences } = result.failure;
       const detail = differences?.length
@@ -235,7 +250,7 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
         cause: result.failure,
       });
     }
-    log(`recovered "${matchId}" from ${snapshot.deliveries.length} balls at ${position(result.state)}`);
+    log(`recovered "${matchId}" from ${checked.ballsReplayed} balls at ${position(result.state)}`);
     return result.state;
   }
 

@@ -17,6 +17,7 @@ import { createSeededRandom } from "../../src/modules/simulator/simulator.random
 import { recoverMatchState } from "../../src/modules/simulator/simulator.recovery.js";
 import { createSimulatorRepository, type SimulatorRepository } from "../../src/modules/simulator/simulator.repository.js";
 import { prisma, resetDatabase } from "../support/db.js";
+import { collectRecoveryHistory } from "../support/recovery-history.js";
 import { directTestUrl } from "../support/direct-test-url.js";
 import { simulateMatch } from "../support/simulated-match.js";
 
@@ -68,7 +69,7 @@ async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs: n
 const ballCount = () => prisma.ball.count({ where: { matchId: DEMO_MATCH_ID } });
 
 async function expectConsistentHistory(): Promise<Delivery[]> {
-  const snapshot = await repo.loadRecoverySnapshot(DEMO_MATCH_ID);
+  const snapshot = await collectRecoveryHistory(repo, DEMO_MATCH_ID);
   expect(snapshot).not.toBeNull();
   expect(snapshot!.deliveries.map((d) => d.seq)).toEqual(snapshot!.deliveries.map((_, i) => i + 1));
   expect(recoverMatchState(snapshot!).status).toBe("consistent");
@@ -151,7 +152,7 @@ describe("simulator orchestrator with PostgreSQL", () => {
     let persists = 0;
     // Before the orchestrator's 3rd write, another writer commits the next ball.
     const store: SimulatorStore = {
-      loadRecoverySnapshot: (id) => repo.loadRecoverySnapshot(id),
+      readRecoveryHistory: (id, visitor) => repo.readRecoveryHistory(id, visitor),
       createMatchWithState: (p) => repo.createMatchWithState(p),
       updateMatchStatus: (id, s) => repo.updateMatchStatus(id, s),
       persistDelivery: async (params) => {
@@ -177,7 +178,7 @@ describe("simulator orchestrator with PostgreSQL", () => {
   it("retries after a failed persist by reloading, without duplicating or skipping a seq", async () => {
     let persists = 0;
     const store: SimulatorStore = {
-      loadRecoverySnapshot: (id) => repo.loadRecoverySnapshot(id),
+      readRecoveryHistory: (id, visitor) => repo.readRecoveryHistory(id, visitor),
       createMatchWithState: (p) => repo.createMatchWithState(p),
       updateMatchStatus: (id, s) => repo.updateMatchStatus(id, s),
       persistDelivery: async (params) => {

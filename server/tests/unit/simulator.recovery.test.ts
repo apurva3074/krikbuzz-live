@@ -4,7 +4,9 @@ import type { Delivery, InningsState } from "../../src/modules/scoring/scoring.t
 import { DEMO_INNINGS_CONFIG } from "../../src/modules/simulator/simulator.config.js";
 import { openingInningsState } from "../../src/modules/simulator/simulator.innings.js";
 import {
+  compareInningsConfig,
   compareInningsState,
+  createHistoryVerifier,
   recoverMatchState,
   replayHistory,
   type RecoveryFailureCode,
@@ -372,5 +374,149 @@ describe("recoverMatchState: any MatchState mismatch fails, nothing is replaced"
 
   it("compareInningsState lists nothing for equal states", () => {
     expect(compareInningsState(truth, structuredClone(truth))).toEqual([]);
+  });
+});
+
+/**
+ * The start-up recovery exactly as it was before the history was verified in
+ * pages (the previous recoverMatchState body, unchanged), as the reference
+ * the paged verifier must match on every input.
+ */
+function referenceRecoverMatchState(input: StartupRecoveryInput): StartupRecoveryResult {
+  const { persisted, deliveries } = input;
+  const configDifferences = compareInningsConfig(persisted.config, config);
+  if (configDifferences.length > 0) {
+    return {
+      status: "failed",
+      failure: {
+        code: "CONFIG_MISMATCH",
+        seq: null,
+        message: `persisted config ${configDifferences.map((d) => d.field).join(", ")} differs from DEMO_INNINGS_CONFIG`,
+        differences: configDifferences,
+      },
+    };
+  }
+  const first = deliveries[0];
+  if (first !== undefined && first.seq !== 1) {
+    return { status: "failed", failure: { code: "SEQUENCE_GAP", seq: 1, message: `ball 1 is missing (history starts at seq ${first.seq})` } };
+  }
+  let opening: InningsState;
+  try {
+    opening = openingInningsState({ matchId: persisted.state.matchId, loopNo: 1, innings: 1, lastSeq: 0, target: null });
+  } catch (error) {
+    return { status: "failed", failure: { code: "INVALID_START", seq: null, message: "the match's opening state cannot be built", cause: error } };
+  }
+  const replay = replayHistory({ startSeq: 1, startState: opening, deliveries, config });
+  if (!replay.ok) return { status: "failed", failure: replay.failure };
+  const differences = compareInningsState(persisted.state, replay.state);
+  if (differences.length > 0) {
+    return {
+      status: "failed",
+      failure: {
+        code: "STATE_MISMATCH",
+        seq: null,
+        message: `persisted MatchState differs from the replayed history in ${differences.map((d) => d.field).join(", ")}`,
+        differences,
+      },
+    };
+  }
+  return { status: "consistent", state: replay.state, config };
+}
+
+/** Feeds the history to a verifier in pages of `size`. */
+function verifyInPages(input: StartupRecoveryInput, size: number): StartupRecoveryResult {
+  const verifier = createHistoryVerifier(input.persisted);
+  for (let i = 0; i < input.deliveries.length; i += size) {
+    if (!verifier.addPage(input.deliveries.slice(i, i + size))) break;
+  }
+  return verifier.finish();
+}
+
+describe("paged verification (createHistoryVerifier) equals the single-pass recovery", () => {
+  const latest = MATCH.deliveries.length;
+  const PAGE_SIZES = [1, 2, 3, 7, 50, 120, 500, 1_000];
+  const extraBall = (ds: Delivery[]) => [...ds, tamper(ds.at(-1)!, { seq: ds.at(-1)!.seq + 1 })];
+
+  const fixtures: [string, StartupRecoveryInput][] = [
+    ["a consistent full history (two loops and a third begun)", startup(latest)],
+    ["a consistent history ending exactly at an innings boundary", startup(END_1_1 + 1)],
+    ["a consistent history ending at a loop boundary", startup(END_1_2 + 1)],
+    ["no balls, opening state", { persisted: { state: OPENING, config }, deliveries: [] }],
+    ["no balls, wrong state", { persisted: { state: { ...OPENING, runs: 4 }, config }, deliveries: [] }],
+    ["a corrupted earlier innings (REPLAY_REJECTED)", withBalls(startup(latest), tamperAt(20, { strikerId: "team1-p09" }))],
+    ["the first ball missing", withBalls(startup(latest), (ds) => ds.slice(1))],
+    ["a missing ball in loop 1", withBalls(startup(latest), (ds) => ds.filter((_, i) => i !== 75))],
+    ["a missing ball at the innings boundary", withBalls(startup(latest), (ds) => ds.filter((_, i) => i !== END_1_1))],
+    ["a missing first ball of loop 2", withBalls(startup(latest), (ds) => ds.filter((_, i) => i !== END_1_2 + 1))],
+    ["a missing latest ball", withBalls(startup(latest), (ds) => ds.slice(0, -1))],
+    ["a duplicated ball", withBalls(startup(latest), (ds) => [...ds.slice(0, 41), ds[40]!, ...ds.slice(41)])],
+    ["a duplicated ball at an innings boundary", withBalls(startup(latest), (ds) => [...ds.slice(0, END_1_1 + 1), ds[END_1_1]!, ...ds.slice(END_1_1 + 1)])],
+    ["an extra row beyond lastSeq", withBalls(startup(latest - 1), extraBall)],
+    ["wrong runsAfter", withBalls(startup(latest), tamperAt(END_1_1 + 30, { runsAfter: 1 }))],
+    ["wrong wicketsAfter", withBalls(startup(latest), tamperAt(END_1_1 + 30, { wicketsAfter: 9 }))],
+    ["wrong legalBallsAfter", withBalls(startup(latest), tamperAt(END_1_1 + 30, { legalBallsAfter: 2 }))],
+    ["an innings skipped", withBalls(startup(latest), (ds) => ds.map((d, i) => (i > END_1_1 && i <= END_1_2 ? tamper(d, { loopNo: 2, innings: 1 }) : d)))],
+    ["an innings that went on after it ended", withBalls(startup(latest), tamperAt(END_1_1 + 1, { innings: 1 }))],
+    ["a loop number going backwards", withBalls(startup(latest), tamperAt(END_1_2 + 3, { loopNo: 1 }))],
+    ["a wrong over number", withBalls(startup(latest), tamperAt(END_1_2 + 10, { over: 0 }))],
+    ["a ball of another match", withBalls(startup(latest), tamperAt(100, { matchId: "m2" }))],
+    ["a bowler outside the roster", withBalls(startup(latest), tamperAt(END_1_1 + 1, { bowlerId: "team2-p07" }))],
+    ["a persisted config mismatch", { ...startup(latest), persisted: { ...startup(latest).persisted, config: { maxLegalBalls: 90, maxWickets: 10 } } }],
+    ["a config mismatch with corrupt history too", { ...withBalls(startup(latest), (ds) => ds.slice(1)), persisted: { state: MATCH.current, config: { maxLegalBalls: 90, maxWickets: 10 } } }],
+    ["a wrong persisted runs", withPersisted(startup(latest), { runs: 1 })],
+    ["a wrong persisted target", withPersisted(startup(END_1_1 + 10), { target: 1 })],
+    ["wrong persisted dismissals", withPersisted(startup(latest), { wickets: 0, dismissedBatterIds: [] })],
+    ["a wrong persisted lastSeq", withPersisted(startup(latest), { lastSeq: latest + 5 })],
+    ["a persisted state before its transition", withPersisted(startup(END_1_1 + 1), { ...MATCH.before[END_1_1]!, isCompleted: true })],
+    ["a persisted matchId of another match", withPersisted(startup(latest), { matchId: "m2" })],
+    ["an unusable persisted matchId", withPersisted(startup(latest), { matchId: "" })],
+  ];
+
+  it.each(fixtures)("%s: the same result at every page size", (_label, input) => {
+    const expected = referenceRecoverMatchState(input);
+    expect(recoverMatchState(input)).toEqual(expected);
+    for (const size of PAGE_SIZES) expect(verifyInPages(input, size)).toEqual(expected);
+  });
+
+  it("covers both outcomes and every failure code among the fixtures", () => {
+    const codes = new Set(fixtures.map(([, input]) => {
+      const result = referenceRecoverMatchState(input);
+      return result.status === "failed" ? result.failure.code : "consistent";
+    }));
+    for (const code of ["consistent", "CONFIG_MISMATCH", "SEQUENCE_GAP", "STATE_MISMATCH", "REPLAY_REJECTED", "DELIVERY_TOTALS_MISMATCH", "MATCH_ID_MISMATCH", "ROSTER_MISMATCH", "INVALID_START"]) {
+      expect(codes).toContain(code);
+    }
+  });
+
+  it("keeps no page: changing a page after it was added does not change the result", () => {
+    const input = startup(latest);
+    const verifier = createHistoryVerifier(input.persisted);
+    for (let i = 0; i < input.deliveries.length; i += 100) {
+      const page = input.deliveries.slice(i, i + 100).map((d) => ({ ...d }));
+      expect(verifier.addPage(page)).toBe(true);
+      for (const d of page) Object.assign(d, { runsAfter: -1, seq: -1 }); // only the running state may be kept
+      page.length = 0;
+    }
+    expect(verifier.finish()).toEqual(referenceRecoverMatchState(input));
+    expect(verifier.ballsReplayed).toBe(latest);
+  });
+
+  it("refuses further pages once failed, and ignores empty pages", () => {
+    const input = withBalls(startup(latest), tamperAt(50, { runsAfter: 999 }));
+    const verifier = createHistoryVerifier(input.persisted);
+    expect(verifier.addPage([])).toBe(true);
+    expect(verifier.addPage(input.deliveries.slice(0, 40))).toBe(true);
+    expect(verifier.addPage([])).toBe(true);
+    expect(verifier.addPage(input.deliveries.slice(40, 80))).toBe(false); // ball 51 is wrong
+    expect(verifier.ballsReplayed).toBe(50);
+    expect(verifier.addPage(input.deliveries.slice(80))).toBe(false);
+    expect(verifier.ballsReplayed).toBe(50); // nothing more replayed
+    expect(verifier.finish()).toEqual(referenceRecoverMatchState(input));
+  });
+
+  it("does not re-validate a continuation page's start state, exactly like the single pass", () => {
+    // Every page boundary inside a valid history is accepted (none reports INVALID_START).
+    const input = startup(latest);
+    for (const size of [1, 13]) expect(verifyInPages(input, size)).toEqual({ status: "consistent", state: MATCH.current, config });
   });
 });

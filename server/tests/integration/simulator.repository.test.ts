@@ -18,6 +18,7 @@ import {
 } from "../../src/modules/simulator/simulator.repository.js";
 import { toReadyMessage } from "../../src/modules/realtime/realtime.messages.js";
 import { prisma, resetDatabase } from "../support/db.js";
+import { collectRecoveryHistory } from "../support/recovery-history.js";
 import { simulateMatch } from "../support/simulated-match.js";
 
 /**
@@ -145,7 +146,7 @@ describe("loading", () => {
 
   it("returns null / empty for a match without MatchState or balls", async () => {
     expect(await repo.loadState("ghost")).toBeNull();
-    expect(await repo.loadRecoverySnapshot("ghost")).toBeNull();
+    expect(await collectRecoveryHistory(repo, "ghost")).toBeNull();
     expect(await repo.loadAllDeliveries("ghost")).toEqual([]);
   });
 
@@ -157,7 +158,7 @@ describe("loading", () => {
     const error = await rejection(repo.loadAllDeliveries(MATCH_ID));
     expect(error).toBeInstanceOf(SimulatorStateError);
     expect((error as SimulatorStateError).code).toBe("INVALID_RECORD");
-    expect(await rejection(repo.loadRecoverySnapshot(MATCH_ID))).toBeInstanceOf(SimulatorStateError);
+    expect(await rejection(collectRecoveryHistory(repo, MATCH_ID))).toBeInstanceOf(SimulatorStateError);
   });
 });
 
@@ -188,7 +189,7 @@ describe("persistDelivery", () => {
     const loaded = await repo.loadState(MATCH_ID);
     expect(loaded?.state).toEqual(MATCH.current);
     expect(loaded?.state).toMatchObject({ innings: 2, target: delivery(FIRST_INNINGS_END + 1).runsAfter + 1 });
-    const snapshot = await repo.loadRecoverySnapshot(MATCH_ID);
+    const snapshot = await collectRecoveryHistory(repo, MATCH_ID);
     expect(recoverMatchState(snapshot!).status).toBe("consistent");
   });
 
@@ -277,7 +278,7 @@ describe("loadRecoverySnapshot", () => {
     await repo.createMatchWithState({ matchId: MATCH_ID, name: "Demo" });
     for (let seq = 1; seq <= 4; seq += 1) await repo.persistDelivery(persistArgs(seq));
 
-    const snapshot = await repo.loadRecoverySnapshot(MATCH_ID);
+    const snapshot = await collectRecoveryHistory(repo, MATCH_ID);
     expect(snapshot).toEqual({ persisted: { state: stateAfter(4), config: DEMO_INNINGS_CONFIG }, deliveries: MATCH.deliveries.slice(0, 4) });
     expect(recoverMatchState(snapshot!)).toEqual({ status: "consistent", state: stateAfter(4), config: DEMO_INNINGS_CONFIG });
   });
@@ -298,7 +299,7 @@ describe("loadRecoverySnapshot", () => {
         },
       },
     });
-    const snapshot = await createSimulatorRepository(hooked).loadRecoverySnapshot(MATCH_ID);
+    const snapshot = await collectRecoveryHistory(createSimulatorRepository(hooked), MATCH_ID);
 
     expect(committedDuringSnapshot).toBe(true);
     expect((await stateRow()).lastSeq).toBe(11); // the write really committed
@@ -306,7 +307,7 @@ describe("loadRecoverySnapshot", () => {
     expect(snapshot!.deliveries.map((d) => d.seq)).toEqual(Array.from({ length: 10 }, (_, i) => i + 1));
     expect(recoverMatchState(snapshot!).status).toBe("consistent");
 
-    const later = await repo.loadRecoverySnapshot(MATCH_ID);
+    const later = await collectRecoveryHistory(repo, MATCH_ID);
     expect(later!.deliveries).toHaveLength(11);
     expect(recoverMatchState(later!).status).toBe("consistent");
   });
@@ -315,7 +316,7 @@ describe("loadRecoverySnapshot", () => {
     await seedHistory(10);
     await prisma.ball.create({ data: toBallCreateData(delivery(11)) });
 
-    const snapshot = await repo.loadRecoverySnapshot(MATCH_ID);
+    const snapshot = await collectRecoveryHistory(repo, MATCH_ID);
     expect(snapshot!.persisted.state.lastSeq).toBe(10);
     expect(snapshot!.deliveries.map((d) => d.seq).at(-1)).toBe(11);
     const result = recoverMatchState(snapshot!);
@@ -342,14 +343,14 @@ describe("recovery head (single statement)", () => {
   it("is the first query of the recovery transaction, after only SET TRANSACTION READ ONLY", async () => {
     await seedHistory(10);
     const { repository, operations } = observedRepository();
-    const snapshot = await repository.loadRecoverySnapshot(MATCH_ID);
+    const snapshot = await collectRecoveryHistory(repository, MATCH_ID);
     expect(snapshot!.deliveries).toHaveLength(10);
     expect(operations).toEqual(["$executeRawUnsafe", "$queryRaw", "Ball.findMany"]);
   });
 
   it("reads no Ball for a match without state or balls", async () => {
     const { repository, operations } = observedRepository();
-    expect(await repository.loadRecoverySnapshot("ghost")).toBeNull();
+    expect(await collectRecoveryHistory(repository, "ghost")).toBeNull();
     expect(operations).toEqual(["$executeRawUnsafe", "$queryRaw"]);
   });
 
@@ -357,7 +358,7 @@ describe("recovery head (single statement)", () => {
     await prisma.match.create({ data: { id: MATCH_ID, name: "Orphans" } });
     await prisma.ball.createMany({ data: MATCH.deliveries.slice(0, 7).map(toBallCreateData) });
     const { repository, operations } = observedRepository();
-    const error = await expectRepositoryError(repository.loadRecoverySnapshot(MATCH_ID), "MATCH_STATE_NOT_FOUND");
+    const error = await expectRepositoryError(collectRecoveryHistory(repository, MATCH_ID), "MATCH_STATE_NOT_FOUND");
     expect(error.message).toContain("7 Ball rows");
     expect(operations).toEqual(["$executeRawUnsafe", "$queryRaw"]);
   });
@@ -384,18 +385,18 @@ describe("recovery head (single statement)", () => {
 
 describe("loadRecoverySnapshot: missing MatchState", () => {
   it("returns null for a nonexistent match (no Match, state or balls)", async () => {
-    expect(await repo.loadRecoverySnapshot("ghost")).toBeNull();
+    expect(await collectRecoveryHistory(repo, "ghost")).toBeNull();
   });
 
   it("returns null for an existing Match with no MatchState and no Ball history", async () => {
     await prisma.match.create({ data: { id: MATCH_ID, name: "Bare" } });
-    expect(await repo.loadRecoverySnapshot(MATCH_ID)).toBeNull();
+    expect(await collectRecoveryHistory(repo, MATCH_ID)).toBeNull();
   });
 
   it("throws MATCH_STATE_NOT_FOUND for an existing Match with Ball history but no MatchState", async () => {
     await prisma.match.create({ data: { id: MATCH_ID, name: "Orphaned balls" } });
     await prisma.ball.createMany({ data: MATCH.deliveries.slice(0, 3).map(toBallCreateData) });
-    const error = await expectRepositoryError(repo.loadRecoverySnapshot(MATCH_ID), "MATCH_STATE_NOT_FOUND");
+    const error = await expectRepositoryError(collectRecoveryHistory(repo, MATCH_ID), "MATCH_STATE_NOT_FOUND");
     expect(error.message).toContain("3 Ball rows");
   });
 });
@@ -440,7 +441,7 @@ describe("loadRecoverySnapshot: read-only enforcement", () => {
 
     // The rejected write aborts the transaction; whatever the snapshot call
     // then does, the write must not have happened.
-    await createSimulatorRepository(observing).loadRecoverySnapshot(MATCH_ID).catch(() => undefined);
+    await collectRecoveryHistory(createSimulatorRepository(observing), MATCH_ID).catch(() => undefined);
 
     expect(writeError).toBeInstanceOf(Prisma.PrismaClientKnownRequestError);
     // SQLSTATE 25006: read_only_sql_transaction.
