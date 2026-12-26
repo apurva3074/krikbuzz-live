@@ -9,7 +9,7 @@
  *   2. The first message must be `{"type":"auth","token":"<JWT>"}` within
  *      `authTimeoutMs`. It is verified with the shared
  *      authenticateAccessTokenWithExpiry() (no duplicate JWT or user logic);
- *      only FAN users may subscribe.
+ *      only FAN users may subscribe, up to maxConnectionsPerUser at once.
  *   3. Then the connection subscribes to the MatchFeed, which alone decides
  *      what is sent and in which order (`ready`/`resumed`/`ball`). The gateway
  *      is only the SubscriberSink transport adapter; it adds no queue.
@@ -52,6 +52,8 @@ export const CLOSE_CODES = {
   AUTH_TIMEOUT: 4408,
   /** `since` is ahead of the match's persisted history. */
   INVALID_CURSOR: 4409,
+  /** The user already has the maximum number of connections (on this server). */
+  TOO_MANY_CONNECTIONS: 4429,
 } as const;
 
 /** How each feed-initiated close is reported to the client. */
@@ -75,6 +77,8 @@ export interface GatewayLimits {
   maxUnauthenticatedPerIp: number;
   /** Upgrade attempts per client address per minute, refused or not. */
   maxUpgradesPerIpPerMinute: number;
+  /** Authenticated connections per user; more are closed with 4429 after authentication. */
+  maxConnectionsPerUser: number;
   /** Time allowed for the authentication message (and its verification). */
   authTimeoutMs: number;
   /** Ping interval; a client that has not answered the previous ping is terminated. */
@@ -91,6 +95,7 @@ export const DEFAULT_GATEWAY_LIMITS: Readonly<GatewayLimits> = Object.freeze({
   maxConnectionsPerIp: 20,
   maxUnauthenticatedPerIp: 10,
   maxUpgradesPerIpPerMinute: 30,
+  maxConnectionsPerUser: 5,
   authTimeoutMs: 5_000,
   heartbeatIntervalMs: 30_000,
   maxBufferedBytes: 1_024 * 1_024,
@@ -204,8 +209,7 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
     createConnectionLimiter({
       maxConnectionsPerIp: limits.maxConnectionsPerIp,
       maxUnauthenticatedPerIp: limits.maxUnauthenticatedPerIp,
-      // Not enforced by the gateway yet.
-      maxConnectionsPerUser: Number.MAX_SAFE_INTEGER,
+      maxConnectionsPerUser: limits.maxConnectionsPerUser,
       maxUpgradesPerIpPerMinute: limits.maxUpgradesPerIpPerMinute,
     });
   let warnedForwardedFor = false;
@@ -330,6 +334,11 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
       if (result.user.role !== "FAN") return this.closeWith(CLOSE_CODES.FORBIDDEN, "fans only");
       const remainingMs = result.expiresAt.getTime() - Date.now();
       if (remainingMs <= 0) return this.closeWith(CLOSE_CODES.UNAUTHENTICATED, "token expired");
+      // Checked and counted with no await since the state check above, so
+      // concurrent authentications of one user cannot exceed the limit.
+      if (!this.lease.acquireUser(result.user.id)) {
+        return this.closeWith(CLOSE_CODES.TOO_MANY_CONNECTIONS, "too many connections");
+      }
 
       this.stopAuthTimer?.();
       this.stopAuthTimer = null;

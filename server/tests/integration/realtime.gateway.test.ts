@@ -180,6 +180,28 @@ describe("WebSocket gateway with PostgreSQL", () => {
     expect(client.received).toEqual([]);
   });
 
+  it("closes a FAN's 6th connection with 4429 and accepts another FAN, then the same FAN once a slot is free", async () => {
+    const own: Client[] = [];
+    for (let i = 0; i < 5; i += 1) own.push(await connect(`?matchId=${MATCH_ID}`, fanToken));
+    await waitUntil(() => own.every((client) => client.received.length === 1), "five ready");
+
+    const sixth = await connect(`?matchId=${MATCH_ID}`, fanToken);
+    expect(await sixth.closed).toEqual({ code: CLOSE_CODES.TOO_MANY_CONNECTIONS, reason: "too many connections" });
+    expect(sixth.received).toEqual([]);
+
+    const otherFan = await createUser("fan2@example.com", "FAN");
+    const other = await connect(`?matchId=${MATCH_ID}`, signAccessToken(otherFan.id));
+    await waitUntil(() => other.received.length === 1, "the other FAN's ready");
+    expect(other.received[0]).toMatchObject({ type: "ready" });
+
+    own[0]!.ws.close();
+    await own[0]!.closed;
+    await waitUntil(() => gateway.stats().connections === 5, "the closed connection's cleanup");
+    const again = await connect(`?matchId=${MATCH_ID}`, fanToken);
+    await waitUntil(() => again.received.length === 1, "ready after a slot was freed");
+    expect(again.received[0]).toMatchObject({ type: "ready" });
+  });
+
   it("refuses upgrades with 503 while the listener is down", async () => {
     await listener.stop();
     await expect(connect(`?matchId=${MATCH_ID}`, fanToken)).rejects.toThrow("HTTP 503");

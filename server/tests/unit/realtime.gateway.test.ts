@@ -859,3 +859,117 @@ describe("per-address slots are released on every exit path", () => {
     expect(limiterIsEmpty(limiter)).toBe(true);
   });
 });
+
+describe("per-user connection limit", () => {
+  const LIMITER_DEFAULTS = { maxConnectionsPerIp: 20, maxUnauthenticatedPerIp: 10, maxConnectionsPerUser: 5, maxUpgradesPerIpPerMinute: 1_000 };
+
+  /** "user:<id>" authenticates as the FAN <id>; other tokens as fakeAuthenticate does. */
+  const asUser: AuthenticateFn = async (token) => {
+    if (!token.startsWith("user:")) return fakeAuthenticate(token);
+    return { user: { id: token.slice(5), name: "U", email: "u@example.com", role: "FAN" }, expiresAt: new Date(Date.now() + 3_600_000) };
+  };
+
+  /** Opens and authenticates; resolves once the outcome is known. */
+  async function attempt(h: Harness, token: string) {
+    const ws = connect(h.url("?matchId=demo"));
+    await opened(ws);
+    const before = h.feeds.subscriptions.length;
+    const done = closed(ws);
+    ws.send(JSON.stringify({ type: "auth", token }));
+    let closedWith: { code: number; reason: string } | undefined;
+    void done.then((c) => (closedWith = c));
+    await waitUntil(() => closedWith !== undefined || h.feeds.subscriptions.length > before, "an outcome");
+    return { ws, outcome: closedWith === undefined ? { subscribed: true } : { closed: closedWith } };
+  }
+
+  it("closes a user's connection beyond the default of 5 with 4429, without subscribing", async () => {
+    const h = await startGateway({ authenticate: asUser });
+    for (let i = 0; i < 5; i += 1) expect((await attempt(h, "user:u1")).outcome).toEqual({ subscribed: true });
+    const sixth = await attempt(h, "user:u1");
+    expect(sixth.outcome).toEqual({ closed: { code: CLOSE_CODES.TOO_MANY_CONNECTIONS, reason: "too many connections" } });
+    expect(h.feeds.subscriptions).toHaveLength(5);
+    expect((await attempt(h, "user:u2")).outcome).toEqual({ subscribed: true }); // other users are unaffected
+  });
+
+  it("frees the user's slot once one of the connections closes", async () => {
+    const h = await startGateway({ authenticate: asUser, limits: { maxConnectionsPerUser: 1 } });
+    const first = await attempt(h, "user:u1");
+    expect((await attempt(h, "user:u1")).outcome).toMatchObject({ closed: { code: CLOSE_CODES.TOO_MANY_CONNECTIONS } });
+    first.ws.close();
+    await waitUntil(() => h.gateway.stats().connections === 0, "cleanup");
+    expect((await attempt(h, "user:u1")).outcome).toEqual({ subscribed: true });
+  });
+
+  it("lets exactly one of two concurrent authentications take the last slot", async () => {
+    const release: (() => void)[] = [];
+    const gated: AuthenticateFn = async (token) => {
+      if (token === "gated") await new Promise<void>((resolve) => release.push(resolve));
+      return asUser("user:u1");
+    };
+    const h = await startGateway({ authenticate: gated, limits: { maxConnectionsPerUser: 2 } });
+    expect((await attempt(h, "fast")).outcome).toEqual({ subscribed: true }); // one slot left
+
+    const racers = [connect(h.url("?matchId=demo")), connect(h.url("?matchId=demo"))];
+    await Promise.all(racers.map(opened));
+    const outcomes = racers.map((ws) => closed(ws));
+    for (const ws of racers) ws.send(JSON.stringify({ type: "auth", token: "gated" }));
+    await waitUntil(() => release.length === 2, "both verifications to be in flight");
+    release.splice(0).forEach((resolve) => resolve()); // both resolve in the same turn
+    await waitUntil(() => h.feeds.subscriptions.length === 2 && h.gateway.stats().connections === 2, "the race to settle");
+    const first = await Promise.race(outcomes);
+    expect(first.code).toBe(CLOSE_CODES.TOO_MANY_CONNECTIONS);
+    expect(h.gateway.stats().subscribed).toBe(2);
+  });
+
+  it("counts a user across client addresses", async () => {
+    const h = await startGateway({ authenticate: asUser, trustedProxyHops: 1, limits: { maxConnectionsPerUser: 1 } });
+    const send = async (forwardedFor: string) => {
+      const ws = forwarded(h, forwardedFor);
+      await opened(ws);
+      const done = closed(ws);
+      ws.send(JSON.stringify({ type: "auth", token: "user:u1" }));
+      return done;
+    };
+    void send("203.0.113.1");
+    await waitUntil(() => h.feeds.subscriptions.length === 1, "the first subscription");
+    expect((await send("198.51.100.1")).code).toBe(CLOSE_CODES.TOO_MANY_CONNECTIONS);
+  });
+
+  it("takes no user slot for a connection closed while its authentication was in flight", async () => {
+    const slow: AuthenticateFn = async (token) => {
+      if (token === "slow-u1") await new Promise((resolve) => setTimeout(resolve, 300));
+      return asUser("user:u1");
+    };
+    const limiter = createConnectionLimiter({ ...LIMITER_DEFAULTS, maxConnectionsPerUser: 1 });
+    const h = await startGateway({ authenticate: slow, limiter, limits: { authTimeoutMs: 100 } });
+    const ws = connect(h.url("?matchId=demo"));
+    await opened(ws);
+    const done = closed(ws);
+    ws.send(JSON.stringify({ type: "auth", token: "slow-u1" }));
+    expect((await done).code).toBe(CLOSE_CODES.AUTH_TIMEOUT);
+    await new Promise((resolve) => setTimeout(resolve, 400)); // the verification finishes afterwards
+    expect(limiter.stats().users).toBe(0);
+    expect((await attempt(h, "fast")).outcome).toEqual({ subscribed: true });
+  });
+
+  it("does not count rejected users (4401, 4403) against any user", async () => {
+    const limiter = createConnectionLimiter({ ...LIMITER_DEFAULTS, maxConnectionsPerUser: 1 });
+    const h = await startGateway({ authenticate: asUser, limiter });
+    expect((await attempt(h, "admin")).outcome).toMatchObject({ closed: { code: CLOSE_CODES.FORBIDDEN } });
+    expect((await attempt(h, "expired")).outcome).toMatchObject({ closed: { code: CLOSE_CODES.UNAUTHENTICATED } });
+    expect(limiter.stats().users).toBe(0);
+  });
+
+  it("releases every slot of a 4429 connection and of the user's other connections", async () => {
+    const limiter = createConnectionLimiter({ ...LIMITER_DEFAULTS, maxConnectionsPerUser: 2 });
+    const h = await startGateway({ authenticate: asUser, limiter });
+    const a = await attempt(h, "user:u1");
+    const b = await attempt(h, "user:u1");
+    expect((await attempt(h, "user:u1")).outcome).toMatchObject({ closed: { code: CLOSE_CODES.TOO_MANY_CONNECTIONS } });
+    await waitUntil(() => h.gateway.stats().connections === 2, "the refused connection's cleanup");
+    expect(limiter.stats()).toMatchObject({ users: 1, connections: 2, unauthenticated: 0 });
+    a.ws.close();
+    b.ws.close();
+    await waitUntil(() => h.gateway.stats().connections === 0 && limiterIsEmpty(limiter), "cleanup");
+  });
+});
