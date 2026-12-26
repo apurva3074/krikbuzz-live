@@ -113,6 +113,68 @@ type SnapshotRow = Nullable<MatchState> & {
   latestSeq: number | null;
 };
 
+/** A MatchState record from a row of nullable MatchState columns, or null when the row has no state. */
+function matchStateRecordFrom(row: Nullable<MatchState>): MatchState | null {
+  if (row.matchId === null) return null;
+  return {
+    matchId: row.matchId,
+    loopNo: row.loopNo!,
+    innings: row.innings!,
+    runs: row.runs!,
+    wickets: row.wickets!,
+    legalBalls: row.legalBalls!,
+    strikerId: row.strikerId!,
+    nonStrikerId: row.nonStrikerId!,
+    currentBowlerId: row.currentBowlerId,
+    previousBowlerId: row.previousBowlerId,
+    dismissedBatterIds: row.dismissedBatterIds!,
+    target: row.target,
+    isCompleted: row.isCompleted!,
+    lastSeq: row.lastSeq!,
+    maxLegalBalls: row.maxLegalBalls!,
+    maxWickets: row.maxWickets!,
+    updatedAt: row.updatedAt!,
+  };
+}
+
+/** The recovery head: what recovery needs before it reads any Ball. */
+export interface RecoveryHead {
+  /** The MatchState row, or null when the match has none. */
+  state: MatchState | null;
+  /** The highest stored seq of the match (null without balls), which may exceed state.lastSeq. */
+  latestSeq: number | null;
+  /** Without a MatchState only: how many Ball rows the match has (null when it has a state). */
+  ballsWithoutState: number | null;
+}
+
+type RecoveryHeadRow = Nullable<MatchState> & { latestSeq: number | null; ballsWithoutState: number | null };
+
+/**
+ * The recovery head in ONE statement (one database snapshot for all of it).
+ * Inside the recovery transaction it is the first query, so it fixes the
+ * transaction's snapshot for every page read after it. The ball count is
+ * computed only when there is no MatchState (it scans the match's balls).
+ */
+export async function readRecoveryHead(client: Pick<SimulatorTransactionClient, "$queryRaw">, matchId: string): Promise<RecoveryHead> {
+  const rows = await client.$queryRaw<RecoveryHeadRow[]>`
+    SELECT
+      s."matchId", s."loopNo", s."innings", s."runs", s."wickets", s."legalBalls",
+      s."strikerId", s."nonStrikerId", s."currentBowlerId", s."previousBowlerId",
+      s."dismissedBatterIds", s."target", s."isCompleted", s."lastSeq",
+      s."maxLegalBalls", s."maxWickets", s."updatedAt",
+      (SELECT max(b."seq") FROM "Ball" b WHERE b."matchId" = ${matchId}) AS "latestSeq",
+      CASE WHEN s."matchId" IS NULL
+        THEN (SELECT count(*)::int FROM "Ball" b WHERE b."matchId" = ${matchId})
+      END AS "ballsWithoutState"
+    FROM (SELECT 1) AS one
+    LEFT JOIN "MatchState" s ON s."matchId" = ${matchId}`;
+  if (rows.length !== 1) {
+    throw new SimulatorRepositoryError("DATABASE_ERROR", `The recovery head query of match ${matchId} returned ${rows.length} rows`);
+  }
+  const row = rows[0]!;
+  return { state: matchStateRecordFrom(row), latestSeq: row.latestSeq, ballsWithoutState: row.ballsWithoutState };
+}
+
 /** Limits for the full-history recovery read: generous, never unlimited. */
 const SNAPSHOT_TRANSACTION = {
   isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
@@ -281,11 +343,12 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
 
   /**
    * MatchState and every Ball of the match from one REPEATABLE READ, READ
-   * ONLY transaction: PostgreSQL takes the snapshot at the first query, so
-   * deliveries committed meanwhile are invisible to both reads. Balls are
-   * not filtered by lastSeq, so recovery can detect unexpected extra rows.
-   * Returns null only when the match has neither a MatchState nor any Ball;
-   * Ball history without a MatchState throws MATCH_STATE_NOT_FOUND.
+   * ONLY transaction: PostgreSQL takes the snapshot at the first query (the
+   * single-statement recovery head), so deliveries committed meanwhile are
+   * invisible to every read. Balls are not filtered by lastSeq, so recovery
+   * can detect unexpected extra rows. Returns null only when the match has
+   * neither a MatchState nor any Ball; Ball history without a MatchState
+   * throws MATCH_STATE_NOT_FOUND (no Ball is read in either case).
    */
   async function loadRecoverySnapshot(matchId: string): Promise<RecoverySnapshot | null> {
     let records;
@@ -293,22 +356,23 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
       records = await db.$transaction(async (tx) => {
         // Must precede every query of the transaction.
         await tx.$executeRawUnsafe("SET TRANSACTION READ ONLY");
-        const state = await tx.matchState.findUnique({ where: { matchId } });
+        const head = await readRecoveryHead(tx, matchId);
+        if (head.state === null) return { head, balls: [] };
         const balls = await tx.ball.findMany({ where: { matchId }, orderBy: { seq: "asc" } });
-        return { state, balls };
+        return { head, balls };
       }, SNAPSHOT_TRANSACTION);
     } catch (error) {
       throw databaseError(`reading the recovery snapshot of match ${matchId}`, error);
     }
-    const { state, balls } = records;
-    if (state === null) {
-      if (balls.length === 0) return null;
+    const { head, balls } = records;
+    if (head.state === null) {
+      if (!head.ballsWithoutState) return null;
       throw new SimulatorRepositoryError(
         "MATCH_STATE_NOT_FOUND",
-        `Match ${matchId} has ${balls.length} Ball rows but no MatchState`,
+        `Match ${matchId} has ${head.ballsWithoutState} Ball rows but no MatchState`,
       );
     }
-    return { persisted: fromMatchStateRecord(state), deliveries: balls.map(fromBallRecord) };
+    return { persisted: fromMatchStateRecord(head.state), deliveries: balls.map(fromBallRecord) };
   }
 
   /**
@@ -383,28 +447,7 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
       throw new SimulatorRepositoryError("DATABASE_ERROR", `The snapshot query of match ${matchId} returned ${rows.length} rows`);
     }
     const row = rows[0]!;
-    const state: MatchState | null =
-      row.matchId === null
-        ? null
-        : {
-            matchId: row.matchId,
-            loopNo: row.loopNo!,
-            innings: row.innings!,
-            runs: row.runs!,
-            wickets: row.wickets!,
-            legalBalls: row.legalBalls!,
-            strikerId: row.strikerId!,
-            nonStrikerId: row.nonStrikerId!,
-            currentBowlerId: row.currentBowlerId,
-            previousBowlerId: row.previousBowlerId,
-            dismissedBatterIds: row.dismissedBatterIds!,
-            target: row.target,
-            isCompleted: row.isCompleted!,
-            lastSeq: row.lastSeq!,
-            maxLegalBalls: row.maxLegalBalls!,
-            maxWickets: row.maxWickets!,
-            updatedAt: row.updatedAt!,
-          };
+    const state = matchStateRecordFrom(row);
     const match = row.matchRowId === null ? null : { id: row.matchRowId, name: row.matchName!, status: row.matchStatus as MatchStatus };
     const latest = row.latestSeq === null ? null : { seq: row.latestSeq };
     if (state === null) {

@@ -12,6 +12,7 @@ import { toBallCreateData, toMatchStateUpdateData } from "../../src/modules/simu
 import { recoverMatchState } from "../../src/modules/simulator/simulator.recovery.js";
 import {
   createSimulatorRepository,
+  readRecoveryHead,
   type SimulatorDatabase,
   type SimulatorTransactionClient,
 } from "../../src/modules/simulator/simulator.repository.js";
@@ -284,18 +285,16 @@ describe("loadRecoverySnapshot", () => {
   it("reads one snapshot: a delivery committed between its two reads is invisible to both", async () => {
     await seedHistory(10);
     let committedDuringSnapshot = false;
-    // Between the MatchState read and the Ball read, commit ball 11 on another connection.
+    // Between the recovery head (MatchState) and the Ball read, commit ball 11 on another connection.
     const hooked = prisma.$extends({
       query: {
-        matchState: {
-          async findUnique({ args, query }) {
-            const result = await query(args);
-            if (!committedDuringSnapshot) {
-              committedDuringSnapshot = true;
-              await repo.persistDelivery(persistArgs(11));
-            }
-            return result;
-          },
+        async $allOperations({ operation, args, query }) {
+          const result = await query(args);
+          if (operation === "$queryRaw" && !committedDuringSnapshot) {
+            committedDuringSnapshot = true;
+            await repo.persistDelivery(persistArgs(11));
+          }
+          return result;
         },
       },
     });
@@ -322,6 +321,64 @@ describe("loadRecoverySnapshot", () => {
     const result = recoverMatchState(snapshot!);
     expect(result.status).toBe("failed");
     expect(result.status === "failed" && result.failure.code).toBe("STATE_MISMATCH");
+  });
+});
+
+describe("recovery head (single statement)", () => {
+  /** The repository on a client that records every operation, in order. */
+  function observedRepository() {
+    const operations: string[] = [];
+    const observed = prisma.$extends({
+      query: {
+        async $allOperations({ operation, model, args, query }) {
+          operations.push(model ? `${model}.${operation}` : operation);
+          return query(args);
+        },
+      },
+    });
+    return { repository: createSimulatorRepository(observed as unknown as SimulatorDatabase), operations };
+  }
+
+  it("is the first query of the recovery transaction, after only SET TRANSACTION READ ONLY", async () => {
+    await seedHistory(10);
+    const { repository, operations } = observedRepository();
+    const snapshot = await repository.loadRecoverySnapshot(MATCH_ID);
+    expect(snapshot!.deliveries).toHaveLength(10);
+    expect(operations).toEqual(["$executeRawUnsafe", "$queryRaw", "Ball.findMany"]);
+  });
+
+  it("reads no Ball for a match without state or balls", async () => {
+    const { repository, operations } = observedRepository();
+    expect(await repository.loadRecoverySnapshot("ghost")).toBeNull();
+    expect(operations).toEqual(["$executeRawUnsafe", "$queryRaw"]);
+  });
+
+  it("reports Ball rows without a MatchState with their exact count, without reading them", async () => {
+    await prisma.match.create({ data: { id: MATCH_ID, name: "Orphans" } });
+    await prisma.ball.createMany({ data: MATCH.deliveries.slice(0, 7).map(toBallCreateData) });
+    const { repository, operations } = observedRepository();
+    const error = await expectRepositoryError(repository.loadRecoverySnapshot(MATCH_ID), "MATCH_STATE_NOT_FOUND");
+    expect(error.message).toContain("7 Ball rows");
+    expect(operations).toEqual(["$executeRawUnsafe", "$queryRaw"]);
+  });
+
+  it.each<[string, () => Promise<void>, { latestSeq: number | null; ballsWithoutState: number | null; lastSeq: number | null }]>([
+    ["no match", async () => {}, { latestSeq: null, ballsWithoutState: 0, lastSeq: null }],
+    ["a match with state and no balls", async () => { await repo.createMatchWithState({ matchId: MATCH_ID, name: "Demo" }); }, { latestSeq: null, ballsWithoutState: null, lastSeq: 0 }],
+    ["a consistent history", () => seedHistory(12), { latestSeq: 12, ballsWithoutState: null, lastSeq: 12 }],
+    ["a ball beyond lastSeq", async () => {
+      await seedHistory(10);
+      await prisma.ball.create({ data: toBallCreateData(delivery(11)) });
+    }, { latestSeq: 11, ballsWithoutState: null, lastSeq: 10 }],
+    ["balls without state", async () => {
+      await prisma.match.create({ data: { id: MATCH_ID, name: "Orphans" } });
+      await prisma.ball.createMany({ data: MATCH.deliveries.slice(0, 3).map(toBallCreateData) });
+    }, { latestSeq: 3, ballsWithoutState: 3, lastSeq: null }],
+  ])("returns the state, latest seq and orphan count for %s", async (_label, seed, expected) => {
+    await seed();
+    const head = await readRecoveryHead(prisma, MATCH_ID);
+    expect({ latestSeq: head.latestSeq, ballsWithoutState: head.ballsWithoutState, lastSeq: head.state?.lastSeq ?? null }).toEqual(expected);
+    if (head.state !== null) expect(head.state).toEqual(await prisma.matchState.findUnique({ where: { matchId: MATCH_ID } }));
   });
 });
 
