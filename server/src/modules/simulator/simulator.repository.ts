@@ -8,6 +8,7 @@
  * caller reloads; on any other error it decides whether to stop.
  */
 import { type Ball, type MatchState, type MatchStatus, Prisma } from "../../generated/prisma/client.js";
+import { isPoolExhaustedError } from "../../lib/prismaErrors.js";
 import type { Delivery, InningsConfig, InningsState } from "../scoring/scoring.types.js";
 import { DEMO_INNINGS_CONFIG } from "./simulator.config.js";
 import { SimulatorRepositoryError } from "./simulator.errors.js";
@@ -148,6 +149,9 @@ function isKnownPrismaError(error: unknown, code: string): boolean {
 
 function databaseError(action: string, error: unknown): SimulatorRepositoryError {
   if (error instanceof SimulatorRepositoryError) return error;
+  if (isPoolExhaustedError(error)) {
+    return new SimulatorRepositoryError("POOL_EXHAUSTED", `No free database connection while ${action}`, { cause: error });
+  }
   return new SimulatorRepositoryError("DATABASE_ERROR", `Database error while ${action}`, { cause: error });
 }
 

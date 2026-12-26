@@ -4,6 +4,7 @@ import {
   createFeedManager,
   type FeedLimits,
   type FeedManager,
+  type FeedManagerOptions,
   type FeedStore,
   type SubscriberCloseReason,
   type SubscriberSink,
@@ -110,9 +111,9 @@ let manager: FeedManager;
 let store: FakeStore;
 const logs: string[] = [];
 
-function setUp(limits: Partial<FeedLimits> = {}): void {
+function setUp(limits: Partial<FeedLimits> = {}, extra: Partial<FeedManagerOptions> = {}): void {
   store = new FakeStore();
-  manager = createFeedManager({ store, limits, log: (line) => logs.push(line) });
+  manager = createFeedManager({ store, limits, log: (line) => logs.push(line), ...extra });
 }
 
 /** Commits `count` balls and notifies, as persistDelivery + the listener would. */
@@ -1205,5 +1206,117 @@ describe("read admission: bounded, FIFO snapshot and replay-page reads (M2, shar
     ["maxReadWaiters", Number.NaN],
   ] as const)("rejects %s = %s", (name, value) => {
     expect(() => createFeedManager({ store: new FakeStore(), limits: { [name]: value } })).toThrow(RangeError);
+  });
+});
+
+describe("pool exhaustion and retry jitter (M3)", () => {
+  const poolExhausted = () => new SimulatorRepositoryError("POOL_EXHAUSTED", "no free database connection");
+  const outage = () => new SimulatorRepositoryError("DATABASE_ERROR", "connection refused");
+  const loggedDelays = (what: string) =>
+    logs.filter((line) => line.includes(what) && line.includes("retrying in")).map((line) => Number(/retrying in (\d+) ms/.exec(line)![1]));
+
+  it("sheds a subscriber whose snapshot finds the pool exhausted: one attempt, closed as overloaded", async () => {
+    store.commit(5);
+    store.beforeSnapshot = () => {
+      throw poolExhausted();
+    };
+    const sink = new FakeSink();
+    const sub = manager.subscribe({ matchId: "demo", since: null, sink });
+    await expect(sub.closed).resolves.toBe("overloaded");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(store.snapshotCalls).toBe(1); // no retry amplification
+    expect(sink.messages).toEqual([]);
+    expect(manager.readStats()).toEqual({ active: 0, waiting: 0 });
+    expect(logs.some((line) => line.includes("closing it as overloaded"))).toBe(true);
+  });
+
+  it("sheds a replay whose page read finds the pool exhausted, after one attempt", async () => {
+    store.commit(20);
+    store.beforeDeliveries = (after) => {
+      if (after === 5) throw poolExhausted();
+    };
+    const sink = new FakeSink();
+    const sub = manager.subscribe({ matchId: "demo", since: 5, sink });
+    await expect(sub.closed).resolves.toBe("overloaded");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(store.deliveryCalls.filter((call) => call.after === 5)).toHaveLength(1);
+    expect(sink.balls()).toEqual([]);
+    expect(manager.readStats()).toEqual({ active: 0, waiting: 0 });
+  });
+
+  it("still retries a genuine outage maxSyncAttempts times before closing as unavailable", async () => {
+    store.commit(5);
+    store.beforeSnapshot = () => {
+      throw outage();
+    };
+    const sub = manager.subscribe({ matchId: "demo", since: null, sink: new FakeSink() });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await expect(sub.closed).resolves.toBe("unavailable");
+    expect(store.snapshotCalls).toBe(5);
+    expect(loggedDelays("load the snapshot")).toEqual([500, 1_000, 2_000, 4_000]); // unchanged without jitter
+  });
+
+  it("keeps the feed's own fetch retrying through pool exhaustion, without closing its subscribers", async () => {
+    store.commit(2);
+    const sink = new FakeSink();
+    const sub = manager.subscribe({ matchId: "demo", since: null, sink });
+    await flush();
+    let failures = 2;
+    store.beforeDeliveries = (after) => {
+      if (after === 2 && failures-- > 0) throw poolExhausted();
+    };
+    await commitAndNotify(3);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(sink.balls()).toEqual([3, 4, 5]);
+    expect(sink.closedWith).toBeNull();
+    expect(sub.state).toBe("live");
+    expect(logs.filter((line) => line.includes("POOL_EXHAUSTED") && line.includes("fetch after seq 2"))).toHaveLength(2);
+  });
+
+  it("jitters subscriber retry delays within each backoff cap", async () => {
+    setUp({}, { retryRandom: () => 0.5 });
+    store.commit(5);
+    let failures = 4;
+    store.beforeSnapshot = () => {
+      if (failures-- > 0) throw outage();
+    };
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: null, sink });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(loggedDelays("load the snapshot")).toEqual([250, 500, 1_000, 2_000]); // half of 500, 1000, 2000, 4000
+    expect(sink.types()).toEqual(["ready"]);
+  });
+
+  it("jitters the feed's fetch retry delays within each backoff cap", async () => {
+    setUp({}, { retryRandom: () => 0.25 });
+    store.commit(2);
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: null, sink });
+    await flush();
+    let failures = 2;
+    store.beforeDeliveries = (after) => {
+      if (after === 2 && failures-- > 0) throw outage();
+    };
+    await commitAndNotify(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(loggedDelays("fetch after seq 2")).toEqual([125, 250]); // a quarter of 500, 1000
+    expect(sink.balls()).toEqual([3]);
+  });
+
+  it("never exceeds the backoff caps with random jitter, and keeps the attempt limit", async () => {
+    setUp({}, { retryRandom: Math.random });
+    store.commit(5);
+    store.beforeSnapshot = () => {
+      throw outage();
+    };
+    const sub = manager.subscribe({ matchId: "demo", since: null, sink: new FakeSink() });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await expect(sub.closed).resolves.toBe("unavailable");
+    const delays = loggedDelays("load the snapshot");
+    expect(delays).toHaveLength(4);
+    delays.forEach((delay, i) => {
+      expect(delay).toBeGreaterThanOrEqual(0);
+      expect(delay).toBeLessThanOrEqual(500 * 2 ** i);
+    });
   });
 });

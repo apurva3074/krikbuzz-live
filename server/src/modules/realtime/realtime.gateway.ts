@@ -22,6 +22,7 @@ import { type RawData, WebSocket, WebSocketServer } from "ws";
 import { z } from "zod";
 import { AppError } from "../../errors/AppError.js";
 import { authenticateAccessTokenWithExpiry } from "../../lib/authenticateAccessToken.js";
+import { isPoolExhaustedError } from "../../lib/prismaErrors.js";
 import type { AuthUser } from "../auth/auth.types.js";
 import { INT4_MAX } from "../simulator/simulator.innings.js";
 import { addressKey, clientAddress, MAX_TRUSTED_PROXY_HOPS } from "./realtime.client-address.js";
@@ -40,7 +41,7 @@ export const CLOSE_CODES = {
   GOING_AWAY: 1001,
   /** Server-side failure (database unavailable, send failed, internal error). */
   INTERNAL_ERROR: 1011,
-  /** Client too slow (backpressure), or too many replays waiting; reconnect with since = last seq applied. */
+  /** Client too slow (backpressure), or the server is busy (reads waiting, pool exhausted); reconnect with since = last seq applied. */
   TRY_AGAIN_LATER: 1013,
   /** Malformed, binary, unexpected or repeated client message. */
   BAD_MESSAGE: 4400,
@@ -66,6 +67,7 @@ const FEED_CLOSE: Record<SubscriberCloseReason, { code: number; reason: string }
   send_failed: { code: CLOSE_CODES.INTERNAL_ERROR, reason: "send failed" },
   unavailable: { code: CLOSE_CODES.INTERNAL_ERROR, reason: "temporarily unavailable" },
   replay_busy: { code: CLOSE_CODES.TRY_AGAIN_LATER, reason: "server busy" },
+  overloaded: { code: CLOSE_CODES.TRY_AGAIN_LATER, reason: "server busy" },
   shutdown: { code: CLOSE_CODES.GOING_AWAY, reason: "server shutting down" },
 };
 
@@ -336,6 +338,11 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
       } catch (error) {
         if (error instanceof AppError && error.status === 401) {
           return this.closeWith(CLOSE_CODES.UNAUTHENTICATED, "invalid or expired token");
+        }
+        if (isPoolExhaustedError(error)) {
+          // No free database connection for the user lookup: shed, like an overloaded feed read.
+          log("authentication shed: the database pool had no free connection");
+          return this.closeWith(CLOSE_CODES.TRY_AGAIN_LATER, "server busy");
         }
         log(`authentication failed: ${error instanceof Error ? error.name : "unknown error"}`);
         return this.closeWith(CLOSE_CODES.INTERNAL_ERROR, "authentication unavailable");

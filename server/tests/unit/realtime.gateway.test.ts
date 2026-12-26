@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { unauthenticatedError } from "../../src/errors/unauthenticated.js";
+import { Prisma } from "../../src/generated/prisma/client.js";
 import type { SubscriberSink, Subscription } from "../../src/modules/realtime/realtime.feed.js";
 import {
   attachRealtimeGateway,
@@ -1014,5 +1015,46 @@ describe("database admission saturation", () => {
     await subscription.params.sink.send(JSON.stringify({ type: "ball", seq: 1 }));
     expect(ws.readyState).toBe(WebSocket.OPEN);
     expect(h.gateway.stats().subscribed).toBe(1);
+  });
+});
+
+describe("database pool exhaustion", () => {
+  const poolTimeout = () =>
+    new Prisma.PrismaClientKnownRequestError("Timed out fetching a new connection from the connection pool.", {
+      code: "P2024",
+      clientVersion: "6.19.3",
+      meta: { connection_limit: 10, timeout: 10 },
+    });
+
+  it("closes with 1013 \"server busy\" when the authentication lookup finds the pool exhausted", async () => {
+    const h = await startGateway({ authenticate: async () => { throw poolTimeout(); } });
+    const ws = connect(h.url("?matchId=demo"));
+    await opened(ws);
+    const done = closed(ws);
+    ws.send(JSON.stringify({ type: "auth", token: "fan" }));
+    expect(await done).toEqual({ code: CLOSE_CODES.TRY_AGAIN_LATER, reason: "server busy" });
+    expect(h.feeds.subscriptions).toEqual([]);
+  });
+
+  it("still closes with 1011 for other database failures during authentication", async () => {
+    const expired = new Prisma.PrismaClientKnownRequestError("Transaction API error: Transaction already closed", {
+      code: "P2028",
+      clientVersion: "6.19.3",
+      meta: { error: "Transaction already closed: the transaction expired." },
+    });
+    const h = await startGateway({ authenticate: async () => { throw expired; } });
+    const ws = connect(h.url("?matchId=demo"));
+    await opened(ws);
+    const done = closed(ws);
+    ws.send(JSON.stringify({ type: "auth", token: "fan" }));
+    expect((await done).code).toBe(CLOSE_CODES.INTERNAL_ERROR);
+  });
+
+  it("closes a subscriber the feed shed as overloaded with 1013 \"server busy\"", async () => {
+    const h = await startGateway();
+    const { ws, subscription } = await authenticated(h);
+    const done = closed(ws);
+    subscription.params.sink.close("overloaded");
+    expect(await done).toEqual({ code: CLOSE_CODES.TRY_AGAIN_LATER, reason: "server busy" });
   });
 });

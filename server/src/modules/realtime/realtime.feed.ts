@@ -54,6 +54,7 @@
  *   that does not complete within `sendTimeoutMs` closes the subscriber as a
  *   slow consumer; others are never affected.
  */
+import { fullJitter, type RetryRandom } from "../../lib/jitter.js";
 import type { Delivery } from "../scoring/scoring.types.js";
 import { SimulatorRepositoryError } from "../simulator/simulator.errors.js";
 import { INT4_MAX } from "../simulator/simulator.innings.js";
@@ -77,6 +78,8 @@ export type SubscriberCloseReason =
   | "unavailable"
   /** Too many database reads (snapshots, replay pages) are waiting on this instance; try again later. */
   | "replay_busy"
+  /** The database connection pool had no free connection; try again later (not retried here). */
+  | "overloaded"
   /** The feed manager is stopping. */
   | "shutdown";
 
@@ -179,6 +182,8 @@ export interface FeedManagerOptions {
   log?: (message: string) => void;
   /** Error-level log; defaults to `log` when that is given, else console.error. */
   logError?: (message: string) => void;
+  /** Full jitter for retry delays (e.g. Math.random); without it delays are exactly the backoff cap. */
+  retryRandom?: RetryRandom;
 }
 
 /** One serialized ball, shared by every subscriber of a feed. */
@@ -218,10 +223,16 @@ function isRetryable(error: unknown): boolean {
   return error instanceof SimulatorRepositoryError && error.code === "DATABASE_ERROR";
 }
 
+/** The connection pool had no free connection: shed, never retried by a subscriber. */
+function isPoolExhausted(error: unknown): boolean {
+  return error instanceof SimulatorRepositoryError && error.code === "POOL_EXHAUSTED";
+}
+
 /**
  * How a failed feed fetch is handled:
- * - "transient": a database error; retried with capped backoff, unbounded
- *   (closing subscribers would not help while PostgreSQL is unreachable);
+ * - "transient": a database error or an exhausted pool; retried with capped,
+ *   jittered backoff, unbounded (closing subscribers would not help while
+ *   PostgreSQL is unreachable, and the one fetch per match serves them all);
  * - "gap": a sequence gap; retried for at most maxSyncAttempts consecutive
  *   fetches (commits are serialized, so a lasting gap is an integrity fault);
  * - "fatal": anything else (malformed rows, serialization or query errors,
@@ -230,7 +241,7 @@ function isRetryable(error: unknown): boolean {
 type FetchFailure = "transient" | "gap" | "fatal";
 
 function classifyFetchFailure(error: unknown): FetchFailure {
-  if (isRetryable(error)) return "transient";
+  if (isRetryable(error) || isPoolExhausted(error)) return "transient";
   if (error instanceof SequenceGapError) return "gap";
   return "fatal";
 }
@@ -344,6 +355,7 @@ class Subscriber implements Subscription {
     private readonly store: FeedStore,
     private readonly log: (message: string) => void,
     private readonly admission: ReadAdmission,
+    private readonly retryRandom: RetryRandom | undefined,
   ) {}
 
   get lastQueuedSeq(): number | null {
@@ -563,8 +575,14 @@ class Subscriber implements Subscription {
       try {
         return await operation();
       } catch (error) {
+        if (isPoolExhausted(error)) {
+          // Retrying would only lengthen the pool's queue: shed this subscriber (1013).
+          this.log(`subscriber of ${this.feed.matchId}: could not ${what} (${describe(error)}); closing it as overloaded`);
+          this.end("overloaded");
+          throw new SubscriberClosed();
+        }
         if (!isRetryable(error) || attempt >= this.limits.maxSyncAttempts) throw error;
-        const delay = backoff(this.limits, attempt);
+        const delay = fullJitter(backoff(this.limits, attempt), this.retryRandom);
         this.log(`subscriber of ${this.feed.matchId}: could not ${what} (${describe(error)}); retrying in ${delay} ms`);
         await sleep(delay, this.abort.signal);
       }
@@ -687,6 +705,7 @@ class MatchFeed {
     private readonly log: (message: string) => void,
     private readonly logError: (message: string) => void,
     private readonly onEmpty: (feed: MatchFeed) => void,
+    private readonly retryRandom: RetryRandom | undefined,
   ) {}
 
   /** A notification: fetch unless the feed has already fetched that seq. */
@@ -771,7 +790,7 @@ class MatchFeed {
             return this.fail(error, `${gapFailures} consecutive attempts`);
           }
           failures += 1;
-          const delay = backoff(this.limits, failures);
+          const delay = fullJitter(backoff(this.limits, failures), this.retryRandom);
           this.log(`feed ${this.matchId}: fetch after seq ${this.lastFetchedSeq} failed (${describe(error)}); retrying in ${delay} ms`);
           await sleep(delay, this.abort.signal);
           this.fetchRequested = true;
@@ -842,10 +861,10 @@ export function createFeedManager(options: FeedManagerOptions): FeedManager {
       }
       let feed = feeds.get(matchId);
       if (feed === undefined) {
-        feed = new MatchFeed(matchId, options.store, limits, log, logError, onEmpty);
+        feed = new MatchFeed(matchId, options.store, limits, log, logError, onEmpty, options.retryRandom);
         feeds.set(matchId, feed);
       }
-      const subscriber = new Subscriber(feed, since, sink, limits, options.store, log, admission);
+      const subscriber = new Subscriber(feed, since, sink, limits, options.store, log, admission, options.retryRandom);
       feed.subscribers.add(subscriber);
       void subscriber.start(matchId);
       return subscriber;

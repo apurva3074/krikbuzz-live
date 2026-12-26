@@ -63,6 +63,8 @@ export type SimulatorRepositoryErrorCode =
   | "INVALID_QUERY"
   /** loadMatchSnapshot: MatchState.lastSeq disagrees with the stored Ball history. */
   | "INCONSISTENT_SNAPSHOT"
+  /** The process's connection pool had no free connection in time (P2024 / transaction start timeout); see cause. */
+  | "POOL_EXHAUSTED"
   /** Any other database failure (constraint, trigger, timeout, connection); see cause. */
   | "DATABASE_ERROR";
 

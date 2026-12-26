@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Ball, MatchState } from "../../src/generated/prisma/client.js";
+import { type Ball, type MatchState, Prisma } from "../../src/generated/prisma/client.js";
 import { SimulatorRepositoryError, SimulatorStateError } from "../../src/modules/simulator/simulator.errors.js";
 import { INT4_MAX } from "../../src/modules/simulator/simulator.innings.js";
 import { toBallCreateData } from "../../src/modules/simulator/simulator.mappers.js";
@@ -166,5 +166,36 @@ describe("loadDeliveriesAfter: arguments and query", () => {
     const repo = createSimulatorRepository(db);
     await expect(repo.loadDeliveriesAfter("m1", 0, 1)).resolves.toEqual([]);
     await expect(repo.loadDeliveriesAfter("m1", INT4_MAX, MAX_DELIVERY_PAGE_SIZE)).resolves.toEqual([]);
+  });
+});
+
+describe("pool exhaustion classification", () => {
+  const clientVersion = "6.19.3";
+  const p2024 = () => new Prisma.PrismaClientKnownRequestError("Timed out fetching a new connection from the connection pool.", { code: "P2024", clientVersion, meta: { connection_limit: 10, timeout: 10 } });
+  const startTimeout = () => new Prisma.PrismaClientKnownRequestError("Transaction API error: Unable to start a transaction in the given time.", { code: "P2028", clientVersion, meta: { error: "Unable to start a transaction in the given time." } });
+  const expired = () => new Prisma.PrismaClientKnownRequestError("Transaction API error: Transaction already closed", { code: "P2028", clientVersion, meta: { error: "Transaction already closed: expired." } });
+  const MATCH = simulateMatch({ matchId: "m1", seed: 9, deliveries: 3 });
+  const persist = { matchId: "m1", expectedLastSeq: 0, delivery: MATCH.deliveries[0]!, nextState: MATCH.before[1]! };
+
+  it.each<[string, () => Error, string]>([
+    ["P2024", p2024, "POOL_EXHAUSTED"],
+    ["a transaction that could not start in time", startTimeout, "POOL_EXHAUSTED"],
+    ["an expired transaction", expired, "DATABASE_ERROR"],
+  ])("persistDelivery reports %s as %s", async (_label, error, code) => {
+    const { db } = fakeDatabase();
+    const failing: SimulatorDatabase = { ...db, $transaction: async () => { throw error(); } };
+    await expect(createSimulatorRepository(failing).persistDelivery(persist)).rejects.toMatchObject({ code });
+  });
+
+  it.each<[string, () => Error, string]>([
+    ["P2024", p2024, "POOL_EXHAUSTED"],
+    ["an expired transaction", expired, "DATABASE_ERROR"],
+  ])("loadDeliveriesAfter reports %s as %s, keeping the cause", async (_label, error, code) => {
+    const { db } = fakeDatabase();
+    const cause = error();
+    const failing: SimulatorDatabase = { ...db, ball: { findMany: async () => { throw cause; } } };
+    const thrown = await createSimulatorRepository(failing).loadDeliveriesAfter("m1", 0, 10).catch((e: unknown) => e);
+    expect(thrown).toBeInstanceOf(SimulatorRepositoryError);
+    expect(thrown).toMatchObject({ code, cause });
   });
 });

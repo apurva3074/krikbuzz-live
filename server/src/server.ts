@@ -31,6 +31,7 @@ try {
   const orchestrator = createSimulatorOrchestrator({
     repository: simulatorRepository,
     random: Math.random,
+    retryRandom: Math.random,
   });
   // Never throws: without a usable DIRECT_DATABASE_URL it logs an error and
   // returns null, and the HTTP server keeps running.
@@ -44,6 +45,7 @@ try {
   // bounded replays and one admission budget for subscribers' reads.
   const feeds = createFeedManager({
     store: realtimeRepository,
+    retryRandom: Math.random,
     limits: {
       maxReplayEvents: env.WS_MAX_REPLAY_EVENTS,
       maxConcurrentReads: env.WS_MAX_CONCURRENT_DB_READS,
@@ -56,6 +58,7 @@ try {
   // logs an error and returns null.
   const listener = startBallNotificationListenerFromEnv({
     directDatabaseUrl: env.DIRECT_DATABASE_URL,
+    retryRandom: Math.random,
     onNotification: (notification) => feeds.onNotification(notification),
     onConnected: (event) => {
       if (event.reconnect) console.log("[realtime-listener] reconnected: catching up active feeds");

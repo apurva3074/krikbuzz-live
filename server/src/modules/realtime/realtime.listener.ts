@@ -18,6 +18,7 @@
  *   throwing callback is logged and never affects the connection.
  * - A keepalive query detects silently dead connections.
  */
+import { fullJitter, type RetryRandom } from "../../lib/jitter.js";
 import pg from "pg";
 import { z } from "zod";
 import { resolveDirectDatabaseUrl } from "../simulator/simulator.leadership.js";
@@ -90,6 +91,8 @@ export interface ListenerOptions {
   timing?: Partial<ListenerTiming>;
   /** Shown in logs and pg_stat_activity.application_name. */
   name?: string;
+  /** Full jitter for reconnect delays (e.g. Math.random); without it delays are exactly the backoff cap. */
+  retryRandom?: RetryRandom;
 }
 
 export interface BallNotificationListener {
@@ -278,7 +281,7 @@ export function startBallNotificationListener(options: ListenerOptions): BallNot
       if (s === null) {
         if (stopping.signal.aborted) break;
         failures += 1;
-        const delay = Math.min(timing.reconnectMaxDelayMs, timing.reconnectBaseDelayMs * 2 ** (failures - 1));
+        const delay = fullJitter(Math.min(timing.reconnectMaxDelayMs, timing.reconnectBaseDelayMs * 2 ** (failures - 1)), options.retryRandom);
         setState("reconnecting", `attempt ${failures} failed; retrying in ${delay} ms`);
         await sleep(delay, stopping.signal);
         continue;
@@ -302,8 +305,10 @@ export function startBallNotificationListener(options: ListenerOptions): BallNot
       if (stopping.signal.aborted) break;
       // Lost: wait before reconnecting (counts as the first failure).
       failures = 1;
-      setState("reconnecting", `retrying in ${timing.reconnectBaseDelayMs} ms`);
-      await sleep(timing.reconnectBaseDelayMs, stopping.signal);
+      // Every instance loses its connection at once when PostgreSQL restarts: jitter spreads their reconnects.
+      const lostDelay = fullJitter(timing.reconnectBaseDelayMs, options.retryRandom);
+      setState("reconnecting", `retrying in ${lostDelay} ms`);
+      await sleep(lostDelay, stopping.signal);
     }
   }
 

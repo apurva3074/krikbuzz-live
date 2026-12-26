@@ -30,7 +30,7 @@ interface Running {
 
 function startRun(
   store: MemorySimulatorStore,
-  options: { seed?: number; timing?: Partial<OrchestratorTiming>; random?: RandomFn } = {},
+  options: { seed?: number; timing?: Partial<OrchestratorTiming>; random?: RandomFn; retryRandom?: () => number } = {},
 ): Running {
   const logs: string[] = [];
   const seeded = options.random ?? createSeededRandom(options.seed ?? 42);
@@ -43,6 +43,7 @@ function startRun(
     repository: store,
     random,
     timing: options.timing,
+    retryRandom: options.retryRandom,
     log: (line) => logs.push(line),
   });
   const controller = new AbortController();
@@ -719,5 +720,40 @@ describe("leadership cancellation during startup recovery", () => {
     controller.abort();
     await done;
     expect(recorded.calls.filter((c) => c.afterAbort)).toEqual([]);
+  });
+});
+
+describe("retry jitter and pool exhaustion (M3)", () => {
+  it("jitters retry delays within the doubling caps", async () => {
+    const store = new MemorySimulatorStore();
+    let failures = 5;
+    store.beforePersist = () => {
+      if (failures-- > 0) throw new SimulatorRepositoryError("DATABASE_ERROR", "down");
+    };
+    const run = startRun(store, { timing: { retryBaseDelayMs: 1_000, retryMaxDelayMs: 3_000 }, retryRandom: () => 0.5 });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await stop(run);
+    expect(run.logs.filter((l) => l.includes("reloading in")).map((l) => /in (\d+) ms/.exec(l)![1])).toEqual([
+      "500",
+      "1000",
+      "1500",
+      "1500",
+      "1500",
+    ]);
+    expectContinuousHistory(store);
+  });
+
+  it("treats an exhausted pool like a transient failure: backs off, reloads and continues", async () => {
+    const store = new MemorySimulatorStore();
+    let failures = 2;
+    store.beforePersist = () => {
+      if (failures-- > 0) throw new SimulatorRepositoryError("POOL_EXHAUSTED", "no free connection");
+    };
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(run.orchestrator.status).toBe("running");
+    expect(run.logs.filter((l) => l.includes("POOL_EXHAUSTED") && l.includes("reloading in"))).toHaveLength(2);
+    await stop(run);
+    expectContinuousHistory(store);
   });
 });

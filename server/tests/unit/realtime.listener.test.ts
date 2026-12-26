@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseBallNotification, startBallNotificationListenerFromEnv } from "../../src/modules/realtime/realtime.listener.js";
+import { parseBallNotification, startBallNotificationListener, startBallNotificationListenerFromEnv } from "../../src/modules/realtime/realtime.listener.js";
 import { ballNotificationPayload } from "../../src/modules/simulator/simulator.repository.js";
 
 describe("parseBallNotification", () => {
@@ -49,5 +49,32 @@ describe("startBallNotificationListenerFromEnv", () => {
     expect(lines[0]).toMatch(/ERROR: DIRECT_DATABASE_URL .*NOT started; the HTTP server keeps running/);
     expect(lines[0]).not.toContain("secret");
     expect(lines[0]).not.toContain("neon.tech");
+  });
+});
+
+describe("reconnect jitter", () => {
+  /** Reconnect delays logged while connecting to a refused local port (no database involved). */
+  async function reconnectDelays(retryRandom?: () => number): Promise<number[]> {
+    const logs: string[] = [];
+    const listener = startBallNotificationListener({
+      connectionString: "postgresql://nobody:nothing@127.0.0.1:1/none",
+      onNotification: () => {},
+      timing: { reconnectBaseDelayMs: 20, reconnectMaxDelayMs: 80, connectTimeoutMs: 1_000 },
+      retryRandom,
+      log: (line) => logs.push(line),
+    });
+    const delays = () => logs.filter((l) => l.includes("retrying in")).map((l) => Number(/retrying in (\d+) ms/.exec(l)![1]));
+    const startedAt = Date.now();
+    while (delays().length < 4 && Date.now() - startedAt < 10_000) await new Promise((r) => setTimeout(r, 10));
+    await listener.stop();
+    return delays().slice(0, 4);
+  }
+
+  it("keeps the exact doubling delays without a random source", async () => {
+    expect(await reconnectDelays()).toEqual([20, 40, 80, 80]);
+  });
+
+  it("scales each delay by the random value, never beyond its cap", async () => {
+    expect(await reconnectDelays(() => 0.5)).toEqual([10, 20, 40, 40]);
   });
 });

@@ -19,6 +19,7 @@
  * All scoring, transition, validation and persistence rules live in the
  * existing modules; this file only sequences them.
  */
+import { fullJitter, type RetryRandom } from "../../lib/jitter.js";
 import { applyDelivery } from "../scoring/scoring.engine.js";
 import { ScoringError } from "../scoring/scoring.errors.js";
 import type { InningsState } from "../scoring/scoring.types.js";
@@ -62,6 +63,8 @@ export interface OrchestratorOptions {
   log?: (message: string) => void;
   /** Clock for scheduling; defaults to Date.now (fake-timer friendly). */
   now?: () => number;
+  /** Full jitter for retry delays (e.g. Math.random); without it delays are exactly the backoff cap. Never the delivery `random`. */
+  retryRandom?: RetryRandom;
 }
 
 export interface SimulatorOrchestrator {
@@ -146,7 +149,7 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
   let haltReason: string | null = null;
 
   const backoff = (failures: number) =>
-    Math.min(timing.retryMaxDelayMs, timing.retryBaseDelayMs * 2 ** Math.max(0, failures - 1));
+    fullJitter(Math.min(timing.retryMaxDelayMs, timing.retryBaseDelayMs * 2 ** Math.max(0, failures - 1)), options.retryRandom);
 
   /**
    * The verified state to simulate from, or null if `signal` aborted first.
