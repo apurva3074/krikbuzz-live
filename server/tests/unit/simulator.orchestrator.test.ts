@@ -7,7 +7,9 @@ import { generateDelivery } from "../../src/modules/simulator/simulator.generato
 import { nextInningsState } from "../../src/modules/simulator/simulator.innings.js";
 import {
   createSimulatorOrchestrator,
+  MAX_PENDING_MANUAL_DELIVERIES,
   type OrchestratorTiming,
+  SimulatorCommandError,
   type SimulatorOrchestrator,
   type SimulatorStore,
 } from "../../src/modules/simulator/simulator.orchestrator.js";
@@ -857,6 +859,207 @@ describe("paginated startup recovery (M3b A2)", () => {
     expect(store.recoveryPages).toEqual([10, 10, 5, 10, 10, 5]); // startup, then the whole history again
     await vi.advanceTimersByTimeAsync(TICK);
     expect(store.balls.at(-1)!.seq).toBe(26);
+    await stop(run);
+    expectContinuousHistory(store);
+  });
+});
+
+describe("manual deliveries (POST /api/matches/:id/simulate)", () => {
+  /** Settles a promise into a value, so a rejection is never unhandled under fake timers. */
+  const outcome = <T>(promise: Promise<T>) =>
+    promise.then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, code: error instanceof SimulatorCommandError ? error.code : String(error) }),
+    );
+
+  it("refuses with NOT_LEADER while the simulator is not running (before run, during recovery, after stop)", async () => {
+    const store = new MemorySimulatorStore();
+    const gate = deferred();
+    store.beforeSnapshot = () => gate.promise;
+    const orchestrator = createSimulatorOrchestrator({ repository: store, random: createSeededRandom(1), log: () => {} });
+    expect(await outcome(orchestrator.requestDelivery({ matchId: DEMO_MATCH_ID }))).toEqual({ ok: false, code: "NOT_LEADER" });
+
+    const controller = new AbortController();
+    const done = orchestrator.run(controller.signal);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(orchestrator.status).toBe("recovering");
+    expect(await outcome(orchestrator.requestDelivery({ matchId: DEMO_MATCH_ID }))).toEqual({ ok: false, code: "NOT_LEADER" });
+
+    gate.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(orchestrator.status).toBe("running");
+    controller.abort();
+    await done;
+    expect(await outcome(orchestrator.requestDelivery({ matchId: DEMO_MATCH_ID }))).toEqual({ ok: false, code: "NOT_LEADER" });
+    expect(store.calls.persist).toBe(0);
+  });
+
+  it("refuses a match this simulator does not run with NOT_SIMULATED", async () => {
+    const store = new MemorySimulatorStore();
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await outcome(run.orchestrator.requestDelivery({ matchId: "other" }))).toEqual({ ok: false, code: "NOT_SIMULATED" });
+    expect(store.calls.persist).toBe(0);
+    await stop(run);
+  });
+
+  it("bowls the next ball immediately through the normal tick and resolves with the persisted delivery", async () => {
+    const { state, deliveries } = persistedMatch(12);
+    const store = new MemorySimulatorStore().seed(state, deliveries);
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const result = await outcome(run.orchestrator.requestDelivery({ matchId: DEMO_MATCH_ID }));
+    // No timer had to fire: the request woke the loop.
+    expect(result.ok).toBe(true);
+    const delivery = (result as { value: Delivery }).value;
+    expect(delivery.seq).toBe(13);
+    expect(store.balls.at(-1)).toEqual(delivery);
+    expect(run.orchestrator.state).toEqual(store.state);
+    expectContinuousHistory(store);
+    await stop(run);
+  });
+
+  it("keeps the scheduled cadence: the scheduled tick still runs at its time after a manual delivery", async () => {
+    const store = new MemorySimulatorStore();
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await run.orchestrator.requestDelivery({ matchId: DEMO_MATCH_ID });
+    expect(store.balls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(TICK - 1_000);
+    expect(store.balls).toHaveLength(2); // the scheduled tick, at 2.5 s
+    await vi.advanceTimersByTimeAsync(TICK);
+    expect(store.balls).toHaveLength(3);
+    await stop(run);
+    expectContinuousHistory(store);
+  });
+
+  it("never overlaps a scheduled delivery: a request during an in-flight persist runs after it", async () => {
+    const store = new MemorySimulatorStore();
+    let active = 0;
+    let maxActive = 0;
+    const gate = deferred();
+    store.beforePersist = async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      if (store.calls.persist === 1) await gate.promise; // the scheduled tick is stuck mid-persist
+      active -= 1;
+    };
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(TICK);
+    expect(store.calls.persist).toBe(1);
+
+    const manual = outcome(run.orchestrator.requestDelivery({ matchId: DEMO_MATCH_ID }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.calls.persist).toBe(1); // queued behind the scheduled tick, not started
+
+    gate.resolve();
+    const result = await manual;
+    expect(result).toMatchObject({ ok: true, value: { seq: 2 } });
+    expect(maxActive).toBe(1);
+    await stop(run);
+    expectContinuousHistory(store);
+  });
+
+  it("serves concurrent requests one at a time, in order, each with its own consecutive seq", async () => {
+    const store = new MemorySimulatorStore();
+    let active = 0;
+    let maxActive = 0;
+    store.beforePersist = async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await Promise.resolve();
+      active -= 1;
+    };
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () => outcome(run.orchestrator.requestDelivery({ matchId: DEMO_MATCH_ID }))),
+    );
+    expect(results.map((r) => (r.ok ? r.value.seq : r.code))).toEqual([1, 2, 3, 4, 5]);
+    expect(maxActive).toBe(1);
+    await stop(run);
+    expectContinuousHistory(store);
+  });
+
+  it("refuses with BUSY beyond the queue limit, without running the refused request", async () => {
+    const store = new MemorySimulatorStore();
+    const gate = deferred();
+    store.beforePersist = () => gate.promise;
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const first = outcome(run.orchestrator.requestDelivery({ matchId: DEMO_MATCH_ID, queueTimeoutMs: 60_000 })); // taken by the loop, stuck
+    await vi.advanceTimersByTimeAsync(0);
+    const queued = Array.from({ length: MAX_PENDING_MANUAL_DELIVERIES }, () =>
+      outcome(run.orchestrator.requestDelivery({ matchId: DEMO_MATCH_ID, queueTimeoutMs: 60_000 })),
+    );
+    expect(await outcome(run.orchestrator.requestDelivery({ matchId: DEMO_MATCH_ID }))).toEqual({ ok: false, code: "BUSY" });
+
+    store.beforePersist = null;
+    gate.resolve();
+    const all = await Promise.all([first, ...queued]);
+    expect(all.every((r) => r.ok)).toBe(true);
+    expect(store.balls).toHaveLength(1 + MAX_PENDING_MANUAL_DELIVERIES);
+    await stop(run);
+    expectContinuousHistory(store);
+  });
+
+  it("drops a request the loop could not start in time with TIMEOUT, and never runs it later", async () => {
+    const store = new MemorySimulatorStore();
+    const gate = deferred();
+    store.beforePersist = () => gate.promise;
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(TICK); // the scheduled tick is now stuck mid-persist
+
+    const late = outcome(run.orchestrator.requestDelivery({ matchId: DEMO_MATCH_ID, queueTimeoutMs: 1_000 }));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await late).toEqual({ ok: false, code: "TIMEOUT" });
+
+    store.beforePersist = null;
+    gate.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.balls).toHaveLength(1); // only the scheduled ball: the timed-out request never ran
+    await stop(run);
+  });
+
+  it("rejects queued requests with NOT_LEADER when leadership is lost, persisting nothing for them", async () => {
+    const store = new MemorySimulatorStore();
+    const gate = deferred();
+    store.beforePersist = () => gate.promise;
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(TICK);
+
+    const queued = outcome(run.orchestrator.requestDelivery({ matchId: DEMO_MATCH_ID, queueTimeoutMs: 60_000 }));
+    run.controller.abort();
+    gate.resolve();
+    await run.done;
+    expect(await queued).toEqual({ ok: false, code: "NOT_LEADER" });
+    expect(store.calls.persist).toBe(1); // the in-flight scheduled tick only
+  });
+
+  it("reports DELIVERY_FAILED when persisting fails, advances nothing, and keeps simulating", async () => {
+    const { state, deliveries } = persistedMatch(5);
+    const store = new MemorySimulatorStore().seed(state, deliveries);
+    let fail = true;
+    store.beforePersist = () => {
+      if (fail) {
+        fail = false;
+        throw new SimulatorRepositoryError("DATABASE_ERROR", "connection lost");
+      }
+    };
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const result = outcome(run.orchestrator.requestDelivery({ matchId: DEMO_MATCH_ID }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await result).toEqual({ ok: false, code: "DELIVERY_FAILED" });
+    expect(store.balls).toHaveLength(5);
+    expect(run.orchestrator.state).toEqual(state);
+
+    await vi.advanceTimersByTimeAsync(1_000 + TICK); // reload after the backoff, then the next tick
+    expect(store.balls.at(-1)!.seq).toBe(6);
     await stop(run);
     expectContinuousHistory(store);
   });

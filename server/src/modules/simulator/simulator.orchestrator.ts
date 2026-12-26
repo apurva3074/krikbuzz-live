@@ -16,6 +16,11 @@
  *      delivery, apply it with the scoring engine, move to the next innings
  *      if it ended, persist delivery + next state atomically (compare-and-
  *      update on lastSeq), and only then advance the in-memory state.
+ *      A manual delivery (requestDelivery, POST /api/matches/:id/simulate)
+ *      is queued for this same loop and runs as its next tick, before the
+ *      scheduled one: tick() has exactly one caller, so a manual and a
+ *      scheduled delivery can never run concurrently. Only an instance whose
+ *      loop is running (the leader, after recovery) accepts one.
  *   3. On a failed persist nothing advances: after a bounded delay (none for
  *      a stale state) the state is reloaded and re-verified from the database
  *      before the next tick.
@@ -26,7 +31,7 @@
 import { fullJitter, type RetryRandom } from "../../lib/jitter.js";
 import { applyDelivery } from "../scoring/scoring.engine.js";
 import { ScoringError } from "../scoring/scoring.errors.js";
-import type { InningsState } from "../scoring/scoring.types.js";
+import type { Delivery, InningsState } from "../scoring/scoring.types.js";
 import { createDemoRoster, DEMO_INNINGS_CONFIG, DEMO_MATCH_ID, DEMO_MATCH_NAME } from "./simulator.config.js";
 import { DeliveryGeneratorError, SimulatorRepositoryError, SimulatorStateError } from "./simulator.errors.js";
 import { generateDelivery } from "./simulator.generator.js";
@@ -71,9 +76,44 @@ export interface OrchestratorOptions {
   retryRandom?: RetryRandom;
 }
 
+/** Most manual deliveries queued at once; more are refused with BUSY. */
+export const MAX_PENDING_MANUAL_DELIVERIES = 8;
+/** How long a manual delivery may wait for the loop before it is dropped (never run) with TIMEOUT. */
+export const DEFAULT_MANUAL_QUEUE_TIMEOUT_MS = 10_000;
+
+export type SimulatorCommandCode = "NOT_LEADER" | "NOT_SIMULATED" | "BUSY" | "TIMEOUT" | "DELIVERY_FAILED";
+
+/** Why a manual delivery (requestDelivery) was not delivered. The message never holds row data. */
+export class SimulatorCommandError extends Error {
+  constructor(
+    readonly code: SimulatorCommandCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "SimulatorCommandError";
+  }
+}
+
+type ManualResult = { ok: true; delivery: Delivery } | { ok: false; error: SimulatorCommandError };
+
+interface ManualRequest {
+  /** Settles the caller's promise; only the first call has an effect. */
+  settle(result: ManualResult): void;
+}
+
+/** The manual-delivery command, as the HTTP layer needs it. */
+export type SimulatorCommands = Pick<SimulatorOrchestrator, "requestDelivery" | "matchId">;
+
 export interface SimulatorOrchestrator {
   /** onLeader callback: simulates until `signal` aborts. Never throws. */
   run(signal: AbortSignal): Promise<void>;
+  /**
+   * One delivery now, persisted by the running loop exactly like a scheduled
+   * tick and never concurrently with one. Rejects with SimulatorCommandError.
+   */
+  requestDelivery(params: { matchId: string; queueTimeoutMs?: number }): Promise<Delivery>;
+  /** The match this simulator runs. */
+  readonly matchId: string;
   readonly status: OrchestratorStatus;
   /** The last successfully persisted state, or null before recovery. */
   readonly state: InningsState | null;
@@ -256,16 +296,17 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
 
   /**
    * One delivery: generate, score, transition, persist. Returns the state to
-   * continue from; the input state is returned unchanged if `signal` aborted
-   * before anything was persisted. Throws if persisting failed.
+   * continue from and the persisted delivery; the input state and no
+   * delivery if `signal` aborted before anything was persisted. Throws if
+   * persisting failed.
    */
-  async function tick(current: InningsState, signal: AbortSignal): Promise<InningsState> {
-    if (signal.aborted) return current;
+  async function tick(current: InningsState, signal: AbortSignal): Promise<{ state: InningsState; delivery: Delivery | null }> {
+    if (signal.aborted) return { state: current, delivery: null };
     const input = generateDelivery(current, { config, roster: createDemoRoster(current.innings), random: options.random });
     const { state: applied, delivery } = applyDelivery(current, input, config);
     const next = applied.isCompleted ? nextInningsState(applied, config) : applied;
     // Leadership lost while computing: discard the delivery, persist nothing.
-    if (signal.aborted) return current;
+    if (signal.aborted) return { state: current, delivery: null };
 
     await repository.persistDelivery({ matchId, expectedLastSeq: current.lastSeq, delivery, nextState: next });
 
@@ -276,42 +317,140 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
           (next.target === null ? "" : `, target ${next.target}`),
       );
     }
-    return next;
+    return { state: next, delivery };
+  }
+
+  /**
+   * Manual deliveries (requestDelivery) waiting for the loop, FIFO. Only the
+   * simulate loop takes from it, so a manual delivery is just one more tick
+   * of the same loop: it never overlaps a scheduled one.
+   */
+  const pending: ManualRequest[] = [];
+  /** Wakes the loop from its wait for the next scheduled tick; set only while it waits. */
+  let wakeLoop: (() => void) | null = null;
+  /** True only while the simulate loop is accepting manual deliveries. */
+  let acceptingManual = false;
+
+  function rejectPending(code: SimulatorCommandCode, message: string): void {
+    for (const request of pending.splice(0)) request.settle({ ok: false, error: new SimulatorCommandError(code, message) });
+  }
+
+  /** Resolves after `ms`, when `signal` aborts, or as soon as a manual delivery is requested. */
+  function waitForTickOrCommand(ms: number, signal: AbortSignal): Promise<void> {
+    if (pending.length > 0 || signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        wakeLoop = null;
+        resolve();
+      };
+      const timer = setTimeout(done, Math.max(0, ms));
+      signal.addEventListener("abort", done, { once: true });
+      wakeLoop = done;
+    });
   }
 
   async function simulate(signal: AbortSignal, initial: InningsState): Promise<void> {
     state = initial;
     let nextTickAt = now() + timing.tickIntervalMs;
     let failures = 0;
+    acceptingManual = true;
 
-    while (!signal.aborted) {
-      await sleep(nextTickAt - now(), signal);
-      if (signal.aborted) break;
-      const tickStartedAt = now();
-      nextTickAt = tickStartedAt + timing.tickIntervalMs;
-
-      try {
-        state = await tick(state, signal);
-        failures = 0;
-        continue;
-      } catch (error) {
-        if (isFatal(error)) throw new SimulatorHalt(`tick at ${position(state)} failed: ${describe(error)}`, { cause: error });
-        if (error instanceof SimulatorRepositoryError && error.code === "STALE_STATE") {
-          log(`stale state at seq ${state.lastSeq} (database is at ${error.actualLastSeq ?? "?"}); reloading without writing`);
-        } else {
-          failures += 1;
-          const delay = backoff(failures);
-          log(`persisting the delivery after seq ${state.lastSeq} failed (${describe(error)}); reloading in ${delay} ms`);
-          await sleep(delay, signal);
+    try {
+      while (!signal.aborted) {
+        await waitForTickOrCommand(nextTickAt - now(), signal);
+        if (signal.aborted) break;
+        // A manual delivery runs first; otherwise only a due scheduled tick runs.
+        const manual = pending.shift() ?? null;
+        if (manual === null) {
+          if (now() < nextTickAt) continue;
+          nextTickAt = now() + timing.tickIntervalMs;
         }
-      }
 
-      // Nothing was advanced: reload and re-verify from the database.
-      const recovered = await recover(signal);
-      if (recovered === null) break;
-      state = recovered;
-      nextTickAt = Math.max(nextTickAt, now());
+        try {
+          const result = await tick(state, signal);
+          state = result.state;
+          failures = 0;
+          if (manual !== null) {
+            manual.settle(
+              result.delivery === null
+                ? { ok: false, error: new SimulatorCommandError("NOT_LEADER", "Leadership was lost before the delivery was persisted") }
+                : { ok: true, delivery: result.delivery },
+            );
+          }
+          continue;
+        } catch (error) {
+          manual?.settle({
+            ok: false,
+            error: new SimulatorCommandError("DELIVERY_FAILED", `The delivery could not be persisted: ${describe(error)}`),
+          });
+          if (isFatal(error)) throw new SimulatorHalt(`tick at ${position(state)} failed: ${describe(error)}`, { cause: error });
+          if (error instanceof SimulatorRepositoryError && error.code === "STALE_STATE") {
+            log(`stale state at seq ${state.lastSeq} (database is at ${error.actualLastSeq ?? "?"}); reloading without writing`);
+          } else {
+            failures += 1;
+            const delay = backoff(failures);
+            log(`persisting the delivery after seq ${state.lastSeq} failed (${describe(error)}); reloading in ${delay} ms`);
+            await sleep(delay, signal);
+          }
+        }
+
+        // Nothing was advanced: reload and re-verify from the database.
+        const recovered = await recover(signal);
+        if (recovered === null) break;
+        state = recovered;
+        nextTickAt = Math.max(nextTickAt, now());
+      }
+    } finally {
+      // Leadership lost, halted or stopped: nothing queued may wait for a loop that is gone.
+      acceptingManual = false;
+      wakeLoop = null;
+      rejectPending("NOT_LEADER", "The simulator is not running on this instance");
     }
+  }
+
+  /**
+   * Asks the running loop for one delivery now, through the normal tick
+   * (generation, scoring, compare-and-update persistence, notification).
+   * Rejects with SimulatorCommandError: NOT_LEADER when this instance is not
+   * running the simulator, BUSY when MAX_PENDING_MANUAL_DELIVERIES are
+   * already queued, TIMEOUT when the loop did not start it within
+   * `queueTimeoutMs` (it is then never run), DELIVERY_FAILED when persisting
+   * failed (nothing was written; the loop recovers as for a scheduled tick).
+   */
+  function requestDelivery(params: { matchId: string; queueTimeoutMs?: number }): Promise<Delivery> {
+    if (params.matchId !== matchId) {
+      return Promise.reject(new SimulatorCommandError("NOT_SIMULATED", `Match ${params.matchId} is not simulated by this simulator`));
+    }
+    if (!acceptingManual || status !== "running") {
+      return Promise.reject(new SimulatorCommandError("NOT_LEADER", "The simulator is not running on this instance"));
+    }
+    if (pending.length >= MAX_PENDING_MANUAL_DELIVERIES) {
+      return Promise.reject(new SimulatorCommandError("BUSY", "Too many manual deliveries are waiting"));
+    }
+    const queueTimeoutMs = params.queueTimeoutMs ?? DEFAULT_MANUAL_QUEUE_TIMEOUT_MS;
+    return new Promise<Delivery>((resolve, reject) => {
+      let settled = false;
+      const request: ManualRequest = {
+        settle(result) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (result.ok) resolve(result.delivery);
+          else reject(result.error);
+        },
+      };
+      // Only a request still in the queue can time out: once the loop took it, it runs to completion.
+      const timer = setTimeout(() => {
+        const index = pending.indexOf(request);
+        if (index === -1) return;
+        pending.splice(index, 1);
+        request.settle({ ok: false, error: new SimulatorCommandError("TIMEOUT", "The simulator did not start the delivery in time") });
+      }, queueTimeoutMs);
+      pending.push(request);
+      wakeLoop?.();
+    });
   }
 
   async function run(signal: AbortSignal): Promise<void> {
@@ -343,6 +482,8 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
 
   return {
     run,
+    requestDelivery,
+    matchId,
     get status() {
       return status;
     },
