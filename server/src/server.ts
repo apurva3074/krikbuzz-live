@@ -55,12 +55,22 @@ try {
   });
 
   // WebSocket upgrades on the same HTTP server (/ws). Refused with 503 while
-  // live notifications are unavailable (no listener, or reconnecting).
+  // live notifications are unavailable (no listener, or reconnecting), and
+  // limited per instance, per client address and per user.
   const gateway = attachRealtimeGateway({
     server,
     feeds,
     isLiveAvailable: () => listener?.isListening ?? false,
     allowedOrigins: env.WS_ALLOWED_ORIGINS,
+    trustedProxyHops: env.WS_TRUSTED_PROXY_HOPS,
+    limits: {
+      maxConnections: env.WS_MAX_CONNECTIONS,
+      maxUnauthenticated: env.WS_MAX_UNAUTHENTICATED,
+      maxConnectionsPerUser: env.WS_MAX_CONNECTIONS_PER_USER,
+      maxConnectionsPerIp: env.WS_MAX_CONNECTIONS_PER_IP,
+      maxUnauthenticatedPerIp: env.WS_MAX_UNAUTHENTICATED_PER_IP,
+      maxUpgradesPerIpPerMinute: env.WS_MAX_UPGRADES_PER_IP_PER_MINUTE,
+    },
   });
 
   let shuttingDown = false;

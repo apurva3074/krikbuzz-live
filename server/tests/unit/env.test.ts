@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { EnvValidationError, parseEnv } from "../../src/config/env.schema.js";
+import { DEFAULT_GATEWAY_LIMITS } from "../../src/modules/realtime/realtime.gateway.js";
 
 const SECRET = "x".repeat(32);
 const DB_URL = "postgresql://user:SuperSecretDbPass@db.example.com/app_db";
@@ -25,6 +26,13 @@ describe("parseEnv", () => {
       JWT_SECRET: SECRET,
       JWT_EXPIRES_IN: "1h",
       BCRYPT_ROUNDS: 12,
+      WS_MAX_CONNECTIONS: 1000,
+      WS_MAX_UNAUTHENTICATED: 100,
+      WS_MAX_CONNECTIONS_PER_USER: 5,
+      WS_MAX_CONNECTIONS_PER_IP: 20,
+      WS_MAX_UNAUTHENTICATED_PER_IP: 10,
+      WS_MAX_UPGRADES_PER_IP_PER_MINUTE: 30,
+      WS_TRUSTED_PROXY_HOPS: 0,
     });
   });
 
@@ -90,5 +98,112 @@ describe("parseEnv", () => {
     expect(message).not.toContain(badSecret);
     expect(message).not.toContain("SuperSecretDbPass");
     expect(message).not.toContain("db.example.com");
+  });
+});
+
+describe("parseEnv: WebSocket limits", () => {
+  it("defaults to the gateway's own defaults", () => {
+    const env = parseEnv(valid);
+    expect({
+      maxConnections: env.WS_MAX_CONNECTIONS,
+      maxUnauthenticated: env.WS_MAX_UNAUTHENTICATED,
+      maxConnectionsPerUser: env.WS_MAX_CONNECTIONS_PER_USER,
+      maxConnectionsPerIp: env.WS_MAX_CONNECTIONS_PER_IP,
+      maxUnauthenticatedPerIp: env.WS_MAX_UNAUTHENTICATED_PER_IP,
+      maxUpgradesPerIpPerMinute: env.WS_MAX_UPGRADES_PER_IP_PER_MINUTE,
+    }).toEqual({
+      maxConnections: DEFAULT_GATEWAY_LIMITS.maxConnections,
+      maxUnauthenticated: DEFAULT_GATEWAY_LIMITS.maxUnauthenticated,
+      maxConnectionsPerUser: DEFAULT_GATEWAY_LIMITS.maxConnectionsPerUser,
+      maxConnectionsPerIp: DEFAULT_GATEWAY_LIMITS.maxConnectionsPerIp,
+      maxUnauthenticatedPerIp: DEFAULT_GATEWAY_LIMITS.maxUnauthenticatedPerIp,
+      maxUpgradesPerIpPerMinute: DEFAULT_GATEWAY_LIMITS.maxUpgradesPerIpPerMinute,
+    });
+    expect(env.WS_TRUSTED_PROXY_HOPS).toBe(0);
+  });
+
+  it("accepts explicit values and treats empty strings as unset", () => {
+    const env = parseEnv({
+      ...valid,
+      WS_MAX_CONNECTIONS: "5000",
+      WS_MAX_UNAUTHENTICATED: "500",
+      WS_MAX_CONNECTIONS_PER_USER: "3",
+      WS_MAX_CONNECTIONS_PER_IP: "50",
+      WS_MAX_UNAUTHENTICATED_PER_IP: "",
+      WS_MAX_UPGRADES_PER_IP_PER_MINUTE: "120",
+      WS_TRUSTED_PROXY_HOPS: "1",
+    });
+    expect(env).toMatchObject({
+      WS_MAX_CONNECTIONS: 5000,
+      WS_MAX_UNAUTHENTICATED: 500,
+      WS_MAX_CONNECTIONS_PER_USER: 3,
+      WS_MAX_CONNECTIONS_PER_IP: 50,
+      WS_MAX_UNAUTHENTICATED_PER_IP: 10,
+      WS_MAX_UPGRADES_PER_IP_PER_MINUTE: 120,
+      WS_TRUSTED_PROXY_HOPS: 1,
+    });
+  });
+
+  it("accepts the bounds", () => {
+    expect(parseEnv({ ...valid, WS_TRUSTED_PROXY_HOPS: "10" }).WS_TRUSTED_PROXY_HOPS).toBe(10);
+    const env = parseEnv({
+      ...valid,
+      WS_MAX_CONNECTIONS: "1",
+      WS_MAX_UNAUTHENTICATED: "1",
+      WS_MAX_CONNECTIONS_PER_USER: "1",
+      WS_MAX_CONNECTIONS_PER_IP: "1",
+      WS_MAX_UNAUTHENTICATED_PER_IP: "1",
+      WS_MAX_UPGRADES_PER_IP_PER_MINUTE: "1",
+    });
+    expect(env.WS_MAX_CONNECTIONS).toBe(1);
+  });
+
+  it.each([
+    ["WS_MAX_CONNECTIONS", "0"],
+    ["WS_MAX_CONNECTIONS", "100001"],
+    ["WS_MAX_UNAUTHENTICATED", "0"],
+    ["WS_MAX_CONNECTIONS_PER_USER", "0"],
+    ["WS_MAX_CONNECTIONS_PER_USER", "1001"],
+    ["WS_MAX_CONNECTIONS_PER_IP", "-5"],
+    ["WS_MAX_UNAUTHENTICATED_PER_IP", "2.5"],
+    ["WS_MAX_UPGRADES_PER_IP_PER_MINUTE", "0"],
+    ["WS_MAX_UPGRADES_PER_IP_PER_MINUTE", "10001"],
+    ["WS_MAX_UPGRADES_PER_IP_PER_MINUTE", "many"],
+    ["WS_TRUSTED_PROXY_HOPS", "-1"],
+    ["WS_TRUSTED_PROXY_HOPS", "11"],
+    ["WS_TRUSTED_PROXY_HOPS", "true"],
+  ])("rejects %s=%s", (key, value) => {
+    const issues = issuesFor({ ...valid, [key]: value });
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toMatch(new RegExp(`^${key} must `));
+  });
+
+  it.each<[string, Record<string, string>, string]>([
+    ["unauthenticated above the total", { WS_MAX_CONNECTIONS: "50", WS_MAX_UNAUTHENTICATED: "51", WS_MAX_CONNECTIONS_PER_IP: "20" }, "WS_MAX_UNAUTHENTICATED must not exceed WS_MAX_CONNECTIONS"],
+    ["per user above the total", { WS_MAX_CONNECTIONS: "50", WS_MAX_UNAUTHENTICATED: "50", WS_MAX_CONNECTIONS_PER_USER: "51" }, "WS_MAX_CONNECTIONS_PER_USER must not exceed WS_MAX_CONNECTIONS"],
+    ["per IP above the total", { WS_MAX_CONNECTIONS: "50", WS_MAX_UNAUTHENTICATED: "50", WS_MAX_CONNECTIONS_PER_IP: "51" }, "WS_MAX_CONNECTIONS_PER_IP must not exceed WS_MAX_CONNECTIONS"],
+    ["unauthenticated per IP above per IP", { WS_MAX_CONNECTIONS_PER_IP: "5", WS_MAX_UNAUTHENTICATED_PER_IP: "6" }, "WS_MAX_UNAUTHENTICATED_PER_IP must not exceed WS_MAX_CONNECTIONS_PER_IP"],
+    ["unauthenticated per IP above unauthenticated", { WS_MAX_UNAUTHENTICATED: "5", WS_MAX_UNAUTHENTICATED_PER_IP: "6", WS_MAX_CONNECTIONS_PER_IP: "20" }, "WS_MAX_UNAUTHENTICATED_PER_IP must not exceed WS_MAX_UNAUTHENTICATED"],
+  ])("rejects %s", (_label, overrides, issue) => {
+    expect(issuesFor({ ...valid, ...overrides })).toEqual([issue]);
+  });
+
+  it("checks the relations against the defaults of unset limits", () => {
+    expect(issuesFor({ ...valid, WS_MAX_CONNECTIONS: "10" })).toEqual([
+      "WS_MAX_UNAUTHENTICATED must not exceed WS_MAX_CONNECTIONS",
+      "WS_MAX_CONNECTIONS_PER_IP must not exceed WS_MAX_CONNECTIONS",
+    ]);
+  });
+
+  it("never includes the received value in error messages", () => {
+    let message = "";
+    try {
+      parseEnv({ ...valid, WS_MAX_CONNECTIONS: "987654321", WS_TRUSTED_PROXY_HOPS: "424242" });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain("WS_MAX_CONNECTIONS");
+    expect(message).not.toContain("987654321");
+    expect(message).not.toContain("424242");
   });
 });

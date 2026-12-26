@@ -24,6 +24,19 @@ function isExactOrigin(value: string): boolean {
 const optional = <T extends z.ZodType>(schema: T) =>
   z.preprocess((value) => (value === "" ? undefined : value), schema);
 
+/** An optional integer setting within [min, max]. */
+const integerSetting = (min: number, max: number, fallback: number) => {
+  const range = { error: `must be between ${min} and ${max}` };
+  return optional(
+    z.coerce
+      .number({ error: "must be a number" })
+      .int({ error: "must be an integer" })
+      .min(min, range)
+      .max(max, range)
+      .default(fallback),
+  );
+};
+
 export const envSchema = z.object({
   NODE_ENV: optional(
     z
@@ -83,6 +96,20 @@ export const envSchema = z.object({
       .optional(),
   ),
 
+  // WebSocket connection limits, enforced per server instance (see
+  // docs/realtime.md). Defaults match DEFAULT_GATEWAY_LIMITS. "Per IP" means
+  // per IPv4 address or per IPv6 /64.
+  WS_MAX_CONNECTIONS: integerSetting(1, 100_000, 1_000),
+  WS_MAX_UNAUTHENTICATED: integerSetting(1, 100_000, 100),
+  WS_MAX_CONNECTIONS_PER_USER: integerSetting(1, 1_000, 5),
+  WS_MAX_CONNECTIONS_PER_IP: integerSetting(1, 100_000, 20),
+  WS_MAX_UNAUTHENTICATED_PER_IP: integerSetting(1, 100_000, 10),
+  WS_MAX_UPGRADES_PER_IP_PER_MINUTE: integerSetting(1, 10_000, 30),
+  // Proxies in front of the server that append to X-Forwarded-For. 0 (the
+  // default) ignores the header. Set it only when the server is reachable
+  // exclusively through those proxies.
+  WS_TRUSTED_PROXY_HOPS: integerSetting(0, 10, 0),
+
   JWT_SECRET: z
     .string({ error: "is required" })
     .min(32, { error: "must be at least 32 characters" }),
@@ -104,6 +131,20 @@ export const envSchema = z.object({
       .max(15, { error: "must be between 10 and 15" })
       .default(12),
   ),
+}).superRefine((env, ctx) => {
+  // Relations are only meaningful once every value is valid on its own.
+  if (ctx.issues.length > 0) return;
+  // A limit that can never be reached is a configuration mistake.
+  const atMost = (key: keyof typeof env, limit: keyof typeof env) => {
+    if ((env[key] as number) > (env[limit] as number)) {
+      ctx.addIssue({ code: "custom", path: [key], message: `must not exceed ${limit}` });
+    }
+  };
+  atMost("WS_MAX_UNAUTHENTICATED", "WS_MAX_CONNECTIONS");
+  atMost("WS_MAX_CONNECTIONS_PER_USER", "WS_MAX_CONNECTIONS");
+  atMost("WS_MAX_CONNECTIONS_PER_IP", "WS_MAX_CONNECTIONS");
+  atMost("WS_MAX_UNAUTHENTICATED_PER_IP", "WS_MAX_CONNECTIONS_PER_IP");
+  atMost("WS_MAX_UNAUTHENTICATED_PER_IP", "WS_MAX_UNAUTHENTICATED");
 });
 
 export type Env = z.infer<typeof envSchema>;
