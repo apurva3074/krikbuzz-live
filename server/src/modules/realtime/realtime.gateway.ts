@@ -3,8 +3,9 @@
  * See docs/realtime.md for the client-facing protocol.
  *
  * Per connection:
- *   1. HTTP upgrade: path, query, Origin, live availability and connection
- *      limits are checked BEFORE upgrading (plain HTTP 4xx/5xx otherwise).
+ *   1. HTTP upgrade: the per-address upgrade rate, path, query, Origin, live
+ *      availability and connection limits (per instance, then per client
+ *      address) are checked BEFORE upgrading (plain HTTP 4xx/5xx otherwise).
  *   2. The first message must be `{"type":"auth","token":"<JWT>"}` within
  *      `authTimeoutMs`. It is verified with the shared
  *      authenticateAccessTokenWithExpiry() (no duplicate JWT or user logic);
@@ -23,7 +24,9 @@ import { AppError } from "../../errors/AppError.js";
 import { authenticateAccessTokenWithExpiry } from "../../lib/authenticateAccessToken.js";
 import type { AuthUser } from "../auth/auth.types.js";
 import { INT4_MAX } from "../simulator/simulator.innings.js";
+import { addressKey, clientAddress, MAX_TRUSTED_PROXY_HOPS } from "./realtime.client-address.js";
 import type { FeedManager, SubscriberCloseReason, SubscriberSink, Subscription } from "./realtime.feed.js";
+import { type ConnectionLease, type ConnectionLimiter, createConnectionLimiter } from "./realtime.limits.js";
 
 export const WS_PATH = "/ws";
 export const MAX_MATCH_ID_LENGTH = 64;
@@ -66,6 +69,12 @@ export interface GatewayLimits {
   maxConnections: number;
   /** Connections that have not authenticated yet (counted within maxConnections). */
   maxUnauthenticated: number;
+  /** Open connections per client address (IPv4 address or IPv6 /64), including upgrades in progress. */
+  maxConnectionsPerIp: number;
+  /** Connections per client address that have not authenticated yet; counted until the socket is gone. */
+  maxUnauthenticatedPerIp: number;
+  /** Upgrade attempts per client address per minute, refused or not. */
+  maxUpgradesPerIpPerMinute: number;
   /** Time allowed for the authentication message (and its verification). */
   authTimeoutMs: number;
   /** Ping interval; a client that has not answered the previous ping is terminated. */
@@ -79,6 +88,9 @@ export interface GatewayLimits {
 export const DEFAULT_GATEWAY_LIMITS: Readonly<GatewayLimits> = Object.freeze({
   maxConnections: 1_000,
   maxUnauthenticated: 100,
+  maxConnectionsPerIp: 20,
+  maxUnauthenticatedPerIp: 10,
+  maxUpgradesPerIpPerMinute: 30,
   authTimeoutMs: 5_000,
   heartbeatIntervalMs: 30_000,
   maxBufferedBytes: 1_024 * 1_024,
@@ -96,6 +108,15 @@ export interface GatewayOptions {
   /** Browser origins allowed to connect; undefined allows any (production must configure it). */
   allowedOrigins?: readonly string[] | undefined;
   limits?: Partial<GatewayLimits>;
+  /**
+   * Proxies in front of the server that append to X-Forwarded-For (0 to
+   * MAX_TRUSTED_PROXY_HOPS = 10). 0, the default, ignores the header and uses the socket
+   * address. Set it only when the server cannot be reached except through
+   * those proxies: otherwise clients can choose the address they are counted under.
+   */
+  trustedProxyHops?: number;
+  /** Per-address and per-user limits; by default created from `limits`. */
+  limiter?: ConnectionLimiter;
   /** Defaults to the shared authenticateAccessTokenWithExpiry. */
   authenticate?: AuthenticateFn;
   /**
@@ -154,14 +175,16 @@ const STATUS_TEXT: Record<number, string> = {
   400: "Bad Request",
   403: "Forbidden",
   404: "Not Found",
+  429: "Too Many Requests",
   503: "Service Unavailable",
 };
 
 /** Answers a refused upgrade with a plain HTTP response, then closes the socket. */
-function refuseUpgrade(socket: Duplex, status: number): void {
+function refuseUpgrade(socket: Duplex, status: number, retryAfterSeconds?: number): void {
   if (socket.destroyed) return;
   const text = STATUS_TEXT[status] ?? "Error";
-  socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(text)}\r\n\r\n${text}`);
+  const retryAfter = retryAfterSeconds === undefined ? "" : `Retry-After: ${retryAfterSeconds}\r\n`;
+  socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\n${retryAfter}Content-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(text)}\r\n\r\n${text}`);
 }
 
 /** The largest setTimeout delay Node accepts (~24.8 days). */
@@ -172,6 +195,20 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
   const authenticate = options.authenticate ?? authenticateAccessTokenWithExpiry;
   const log = (message: string) => (options.log ?? console.log)(`[ws] ${message}`);
   const allowedOrigins = options.allowedOrigins === undefined ? null : new Set(options.allowedOrigins);
+  const trustedProxyHops = options.trustedProxyHops ?? 0;
+  if (!Number.isInteger(trustedProxyHops) || trustedProxyHops < 0 || trustedProxyHops > MAX_TRUSTED_PROXY_HOPS) {
+    throw new RangeError(`trustedProxyHops must be an integer from 0 to ${MAX_TRUSTED_PROXY_HOPS}`);
+  }
+  const limiter =
+    options.limiter ??
+    createConnectionLimiter({
+      maxConnectionsPerIp: limits.maxConnectionsPerIp,
+      maxUnauthenticatedPerIp: limits.maxUnauthenticatedPerIp,
+      // Not enforced by the gateway yet.
+      maxConnectionsPerUser: Number.MAX_SAFE_INTEGER,
+      maxUpgradesPerIpPerMinute: limits.maxUpgradesPerIpPerMinute,
+    });
+  let warnedForwardedFor = false;
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_INCOMING_MESSAGE_BYTES, clientTracking: false });
 
   const connections = new Set<Connection>();
@@ -220,6 +257,8 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
       private readonly ws: WebSocket,
       private readonly matchId: string,
       private readonly since: number | null,
+      /** Per-address (and per-user) slots, released at cleanup. */
+      private readonly lease: ConnectionLease,
     ) {
       unauthenticated += 1;
       ws.on("message", (data, isBinary) => this.onMessage(data, isBinary));
@@ -295,6 +334,7 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
       this.stopAuthTimer?.();
       this.stopAuthTimer = null;
       this.uncount();
+      this.lease.markAuthenticated();
       this.state = "subscribed";
       this.stopExpiryTimer = startTimer(
         () => this.closeWith(CLOSE_CODES.UNAUTHENTICATED, "token expired"),
@@ -367,6 +407,7 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
       this.stopCloseTimer?.();
       this.stopCloseTimer = null;
       connections.delete(this);
+      this.lease.release();
       this.resolveClosed();
     }
   }
@@ -374,6 +415,15 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
   function onUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
     socket.on("error", () => socket.destroy());
     if (closing) return refuseUpgrade(socket, 503);
+
+    // Every attempt counts against its address's budget, malformed ones included.
+    if (trustedProxyHops === 0 && !warnedForwardedFor && request.headers["x-forwarded-for"] !== undefined) {
+      warnedForwardedFor = true;
+      log("X-Forwarded-For received but WS_TRUSTED_PROXY_HOPS is 0: behind a proxy, every client shares the proxy's connection limits");
+    }
+    const key = addressKey(clientAddress(request, trustedProxyHops));
+    const attempt = limiter.recordAttempt(key);
+    if (!attempt.ok) return refuseUpgrade(socket, 429, attempt.retryAfterSeconds);
 
     let url: URL;
     try {
@@ -391,24 +441,30 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
     if (!options.isLiveAvailable()) return refuseUpgrade(socket, 503);
     if (connections.size + pendingUpgrades.size >= limits.maxConnections) return refuseUpgrade(socket, 503);
     if (unauthenticated + pendingUpgrades.size >= limits.maxUnauthenticated) return refuseUpgrade(socket, 503);
+    // Last check, so no later refusal has to give the address's slots back.
+    const acquired = limiter.tryAcquire(key);
+    if (!acquired.ok) return refuseUpgrade(socket, 429);
+    const { lease } = acquired;
 
     // Reserve a slot until the handshake completes or the socket closes
     // (ws answers an invalid handshake itself and never calls back), released
     // exactly once, whichever happens first. close() destroys reserved sockets.
+    // The lease goes to the Connection (handOver) or is released with the slot.
     let reserved = true;
     let socketClosed!: () => void;
     pendingUpgrades.set(socket, new Promise<void>((resolve) => (socketClosed = resolve)));
-    const release = () => {
+    const release = (handOver = false) => {
       if (!reserved) return;
       reserved = false;
       pendingUpgrades.delete(socket);
       socket.off("close", onSocketClose);
+      if (!handOver) lease.release();
       socketClosed();
     };
     const onSocketClose = () => release();
     socket.once("close", onSocketClose);
 
-    void completeUpgrade(request, socket, head, params, release);
+    void completeUpgrade(request, socket, head, params, lease, release);
   }
 
   async function completeUpgrade(
@@ -416,7 +472,8 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
     socket: Duplex,
     head: Buffer,
     params: { matchId: string; since: number | null },
-    release: () => void,
+    lease: ConnectionLease,
+    release: (handOver?: boolean) => void,
   ): Promise<void> {
     if (options.upgradeGate) {
       try {
@@ -434,13 +491,13 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
       return;
     }
     wss.handleUpgrade(request, socket, head, (ws) => {
-      release();
+      release(!closing);
       if (closing) {
         // Never leave an unmanaged socket behind once shutdown has started.
         ws.terminate();
         return;
       }
-      connections.add(new Connection(ws, params.matchId, params.since));
+      connections.add(new Connection(ws, params.matchId, params.since, lease));
     });
   }
 

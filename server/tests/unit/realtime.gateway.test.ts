@@ -13,6 +13,7 @@ import {
   type GatewayLimits,
   parseConnectParams,
 } from "../../src/modules/realtime/realtime.gateway.js";
+import { type ConnectionLimiter, createConnectionLimiter } from "../../src/modules/realtime/realtime.limits.js";
 import { INT4_MAX } from "../../src/modules/simulator/simulator.innings.js";
 
 /**
@@ -71,6 +72,9 @@ async function startGateway(
     allowedOrigins?: string[];
     authenticate?: AuthenticateFn;
     upgradeGate?: () => Promise<void>;
+    trustedProxyHops?: number;
+    limiter?: ConnectionLimiter;
+    log?: (message: string) => void;
   } = {},
 ): Promise<Harness> {
   const server = createServer((_req, res) => {
@@ -88,7 +92,9 @@ async function startGateway(
     authenticate: options.authenticate ?? fakeAuthenticate,
     upgradeGate: options.upgradeGate,
     limits: { authTimeoutMs: 500, heartbeatIntervalMs: 10_000, closeHandshakeTimeoutMs: 1_000, ...options.limits },
-    log: () => {},
+    trustedProxyHops: options.trustedProxyHops,
+    limiter: options.limiter,
+    log: options.log ?? (() => {}),
   });
   const { port } = server.address() as AddressInfo;
   const harness: Harness = {
@@ -540,5 +546,316 @@ describe("shutdown with an upgrade in progress", () => {
     held.releaseAll();
     await waitUntil(() => h.gateway.stats().connections === 1, "the upgrade to complete");
     expect(h.gateway.stats().pendingUpgrades).toBe(0);
+  });
+});
+
+/** The HTTP status and Retry-After header of a refused upgrade. */
+const refusal = (ws: WebSocket) =>
+  new Promise<{ status: number; retryAfter: string | undefined }>((resolve, reject) => {
+    ws.once("unexpected-response", (_req, res) =>
+      resolve({ status: res.statusCode ?? 0, retryAfter: res.headers["retry-after"] as string | undefined }),
+    );
+    ws.once("open", () => reject(new Error("the upgrade was accepted")));
+  });
+
+/** A connection whose upgrade request carries an X-Forwarded-For header. */
+const forwarded = (h: Harness, forwardedFor: string) =>
+  connect(h.url("?matchId=demo"), { headers: { "x-forwarded-for": forwardedFor } });
+
+/** A limiter for observing the gateway's per-address bookkeeping. */
+const observedLimiter = () =>
+  createConnectionLimiter({
+    maxConnectionsPerIp: 20,
+    maxUnauthenticatedPerIp: 10,
+    maxConnectionsPerUser: 5,
+    maxUpgradesPerIpPerMinute: 1_000,
+  });
+
+const limiterIsEmpty = (limiter: ConnectionLimiter) => {
+  const stats = limiter.stats();
+  return stats.ips === 0 && stats.users === 0 && stats.connections === 0 && stats.unauthenticated === 0;
+};
+
+describe("per-address connection limits", () => {
+  it("refuses with 429 once an address has its maximum of connections, until one closes", async () => {
+    const h = await startGateway({ limits: { maxConnectionsPerIp: 2, maxUnauthenticatedPerIp: 2 } });
+    const first = await authenticated(h);
+    await authenticated(h);
+    expect(await refusedWith(connect(h.url("?matchId=demo")))).toBe(429);
+    first.ws.close();
+    await waitUntil(() => h.gateway.stats().connections === 1, "cleanup");
+    await opened(connect(h.url("?matchId=demo")));
+  });
+
+  it("refuses with 429 once an address has its maximum of unauthenticated connections, until one authenticates", async () => {
+    const h = await startGateway({ limits: { maxConnectionsPerIp: 5, maxUnauthenticatedPerIp: 1 } });
+    const first = connect(h.url("?matchId=demo"));
+    await opened(first);
+    expect(await refusedWith(connect(h.url("?matchId=demo")))).toBe(429);
+    first.send(JSON.stringify({ type: "auth", token: "fan" }));
+    await waitUntil(() => h.feeds.subscriptions.length === 1, "the first to authenticate");
+    await opened(connect(h.url("?matchId=demo")));
+  });
+
+  it("keeps an unauthenticated slot counted until the refused socket is cleaned up", async () => {
+    const limiter = observedLimiter();
+    const h = await startGateway({ limiter, limits: { closeHandshakeTimeoutMs: 300 } });
+    const ws = connect(h.url("?matchId=demo"));
+    await opened(ws);
+    (ws as unknown as { _socket: { pause(): void } })._socket.pause(); // never answers the close frame
+    ws.send(JSON.stringify({ type: "auth", token: "expired" }));
+    await waitUntil(() => h.gateway.stats().unauthenticated === 0, "the close to start");
+    // The instance count drops when closing starts; the address keeps its slot until cleanup.
+    expect(h.gateway.stats().connections).toBe(1);
+    expect(limiter.stats()).toMatchObject({ connections: 1, unauthenticated: 1 });
+    await waitUntil(() => h.gateway.stats().connections === 0, "termination after the close timeout");
+    expect(limiterIsEmpty(limiter)).toBe(true);
+  });
+
+  it("counts a pending upgrade against its address", async () => {
+    const held: (() => void)[] = [];
+    const h = await startGateway({
+      upgradeGate: () => new Promise<void>((resolve) => held.push(resolve)),
+      limits: { maxConnectionsPerIp: 1, maxUnauthenticatedPerIp: 1 },
+    });
+    connect(h.url("?matchId=demo"));
+    await waitUntil(() => h.gateway.stats().pendingUpgrades === 1, "the upgrade to be pending");
+    expect(await refusedWith(connect(h.url("?matchId=demo")))).toBe(429);
+    held.splice(0).forEach((resolve) => resolve());
+    await waitUntil(() => h.gateway.stats().connections === 1, "the upgrade to complete");
+  });
+
+  it("applies the instance limits (503) before the per-address limits (429)", async () => {
+    const h = await startGateway({ limits: { maxConnections: 1, maxConnectionsPerIp: 1, maxUnauthenticatedPerIp: 1 } });
+    await opened(connect(h.url("?matchId=demo")));
+    expect(await refusedWith(connect(h.url("?matchId=demo")))).toBe(503);
+  });
+
+  it("keeps other addresses unaffected", async () => {
+    const h = await startGateway({ trustedProxyHops: 1, limits: { maxConnectionsPerIp: 1, maxUnauthenticatedPerIp: 1 } });
+    await opened(forwarded(h, "203.0.113.1"));
+    expect(await refusedWith(forwarded(h, "203.0.113.1"))).toBe(429);
+    await opened(forwarded(h, "203.0.113.2"));
+  });
+});
+
+describe("upgrade rate limit", () => {
+  it("refuses with 429 and Retry-After once an address exceeds its attempts per minute", async () => {
+    const h = await startGateway({ limits: { maxUpgradesPerIpPerMinute: 3 } });
+    for (let i = 0; i < 3; i += 1) await opened(connect(h.url("?matchId=demo")));
+    expect(await refusal(connect(h.url("?matchId=demo")))).toEqual({ status: 429, retryAfter: "20" });
+  });
+
+  it("counts refused and malformed attempts too", async () => {
+    const h = await startGateway({ limits: { maxUpgradesPerIpPerMinute: 2 } });
+    expect(await refusedWith(connect(h.url("?matchId=demo", "/other")))).toBe(404);
+    expect(await refusedWith(connect(h.url("")))).toBe(400);
+    expect((await refusal(connect(h.url("?matchId=demo")))).status).toBe(429);
+    expect(h.gateway.stats().connections).toBe(0);
+  });
+
+  it("rate-limits per address", async () => {
+    const h = await startGateway({ trustedProxyHops: 1, limits: { maxUpgradesPerIpPerMinute: 1 } });
+    await opened(forwarded(h, "203.0.113.1"));
+    expect(await refusedWith(forwarded(h, "203.0.113.1"))).toBe(429);
+    await opened(forwarded(h, "203.0.113.2"));
+  });
+});
+
+describe("client address and proxy trust", () => {
+  it("ignores X-Forwarded-For by default and warns once", async () => {
+    const logged: string[] = [];
+    const h = await startGateway({ log: (m) => logged.push(m), limits: { maxConnectionsPerIp: 1, maxUnauthenticatedPerIp: 1 } });
+    await opened(forwarded(h, "203.0.113.1"));
+    // A forged header does not give the same socket address a new budget.
+    expect(await refusedWith(forwarded(h, "203.0.113.2"))).toBe(429);
+    expect(logged.filter((m) => m.includes("X-Forwarded-For"))).toHaveLength(1);
+    expect(logged.join("\n")).not.toContain("203.0.113");
+  });
+
+  it("uses the address appended by a trusted proxy, not one supplied by the client", async () => {
+    const h = await startGateway({ trustedProxyHops: 1, limits: { maxConnectionsPerIp: 1, maxUnauthenticatedPerIp: 1 } });
+    await opened(forwarded(h, "198.51.100.1, 203.0.113.1"));
+    expect(await refusedWith(forwarded(h, "198.51.100.2, 203.0.113.1"))).toBe(429);
+  });
+
+  it("groups IPv6 clients by /64, so rotating addresses does not bypass the limit", async () => {
+    const h = await startGateway({ trustedProxyHops: 1, limits: { maxConnectionsPerIp: 1, maxUnauthenticatedPerIp: 1 } });
+    await opened(forwarded(h, "2001:db8:1:2::a"));
+    expect(await refusedWith(forwarded(h, "2001:db8:1:2::b"))).toBe(429);
+    expect(await refusedWith(forwarded(h, "2001:DB8:1:2:ffff:ffff:ffff:ffff"))).toBe(429);
+    await opened(forwarded(h, "2001:db8:1:3::a")); // a different /64
+  });
+
+  it("counts an IPv4-mapped IPv6 address as the IPv4 address", async () => {
+    const h = await startGateway({ trustedProxyHops: 1, limits: { maxConnectionsPerIp: 1, maxUnauthenticatedPerIp: 1 } });
+    await opened(forwarded(h, "::ffff:203.0.113.9"));
+    expect(await refusedWith(forwarded(h, "203.0.113.9"))).toBe(429);
+  });
+
+  it("counts a request with an invalid forwarded entry under the socket address", async () => {
+    const h = await startGateway({ trustedProxyHops: 1, limits: { maxConnectionsPerIp: 1, maxUnauthenticatedPerIp: 1 } });
+    await opened(forwarded(h, "not-an-ip"));
+    expect(await refusedWith(connect(h.url("?matchId=demo")))).toBe(429); // same socket address, no header
+  });
+
+  it.each([-1, 1.5, 11])("rejects trustedProxyHops = %s", (hops) => {
+    const options = { server: createServer(), feeds: new FakeFeeds(), isLiveAvailable: () => true, log: () => {} };
+    expect(() => attachRealtimeGateway({ ...options, trustedProxyHops: hops })).toThrow(RangeError);
+  });
+});
+
+describe("per-address slots are released on every exit path", () => {
+  it.each<[string, (ws: WebSocket) => void]>([
+    ["the client closing", (ws) => ws.close()],
+    ["an invalid token (4401)", (ws) => ws.send(JSON.stringify({ type: "auth", token: "expired" }))],
+    ["an ADMIN (4403)", (ws) => ws.send(JSON.stringify({ type: "auth", token: "admin" }))],
+    ["a malformed message (4400)", (ws) => ws.send("{not json")],
+    ["an authentication backend failure (1011)", (ws) => ws.send(JSON.stringify({ type: "auth", token: "db-down" }))],
+    ["the client vanishing", (ws) => ws.terminate()],
+  ])("before authentication: %s", async (_label, act) => {
+    const limiter = observedLimiter();
+    const h = await startGateway({ limiter });
+    const ws = connect(h.url("?matchId=demo"));
+    await opened(ws);
+    expect(limiter.stats()).toMatchObject({ ips: 1, connections: 1, unauthenticated: 1 });
+    act(ws);
+    await waitUntil(() => h.gateway.stats().connections === 0 && limiterIsEmpty(limiter), "cleanup");
+  });
+
+  it.each<[string, (ws: WebSocket, h: Harness) => void]>([
+    ["the client closing", (ws) => ws.close()],
+    ["the client vanishing", (ws) => ws.terminate()],
+    ["a second auth message (4400)", (ws) => ws.send(JSON.stringify({ type: "auth", token: "fan" }))],
+    ["the feed ending the subscription", (_ws, h) => h.feeds.subscriptions[0]!.params.sink.close("slow_consumer")],
+    ["a socket error", (ws) => (ws as unknown as { _socket: { write(data: Buffer): void } })._socket.write(Buffer.from([0x81, 0x02, 0x68, 0x69]))],
+  ])("after authentication: %s", async (_label, act) => {
+    const limiter = observedLimiter();
+    const h = await startGateway({ limiter });
+    const { ws } = await authenticated(h);
+    expect(limiter.stats()).toMatchObject({ ips: 1, connections: 1, unauthenticated: 0 });
+    act(ws, h);
+    await waitUntil(() => h.gateway.stats().connections === 0 && limiterIsEmpty(limiter), "cleanup");
+  });
+
+  it("the authentication timeout", async () => {
+    const limiter = observedLimiter();
+    const h = await startGateway({ limiter, limits: { authTimeoutMs: 100 } });
+    const ws = connect(h.url("?matchId=demo"));
+    await opened(ws);
+    expect((await closed(ws)).code).toBe(CLOSE_CODES.AUTH_TIMEOUT);
+    await waitUntil(() => limiterIsEmpty(limiter), "cleanup");
+  });
+
+  it("token expiry", async () => {
+    const limiter = observedLimiter();
+    const h = await startGateway({ limiter });
+    const { ws } = await authenticated(h, "?matchId=demo", "soon");
+    expect((await closed(ws)).code).toBe(CLOSE_CODES.UNAUTHENTICATED);
+    await waitUntil(() => limiterIsEmpty(limiter), "cleanup");
+  });
+
+  it("a missed heartbeat", async () => {
+    const limiter = observedLimiter();
+    const h = await startGateway({ limiter, limits: { heartbeatIntervalMs: 100 } });
+    const ws = connect(h.url("?matchId=demo"), { autoPong: false });
+    await opened(ws);
+    ws.send(JSON.stringify({ type: "auth", token: "fan" }));
+    expect((await closed(ws)).code).toBe(1006);
+    await waitUntil(() => limiterIsEmpty(limiter), "cleanup");
+  });
+
+  it("a client that does not complete the close handshake", async () => {
+    const limiter = observedLimiter();
+    const h = await startGateway({ limiter, limits: { closeHandshakeTimeoutMs: 100 } });
+    const ws = connect(h.url("?matchId=demo"));
+    await opened(ws);
+    const socket = (ws as unknown as { _socket: { pause(): void } })._socket;
+    socket.pause(); // never reads the close frame
+    ws.send(JSON.stringify({ type: "auth", token: "expired" }));
+    await waitUntil(() => h.gateway.stats().connections === 0, "termination after the close timeout", 3_000);
+    expect(limiterIsEmpty(limiter)).toBe(true);
+  });
+
+  it("shutdown, for open and pending connections", async () => {
+    const limiter = observedLimiter();
+    const held: (() => void)[] = [];
+    let holdNext = false;
+    const h = await startGateway({ limiter, upgradeGate: () => (holdNext ? new Promise<void>((r) => held.push(r)) : Promise.resolve()) });
+    await authenticated(h);
+    await opened(connect(h.url("?matchId=demo")));
+    holdNext = true;
+    connect(h.url("?matchId=demo"));
+    await waitUntil(() => held.length === 1, "a pending upgrade");
+    expect(limiter.stats()).toMatchObject({ connections: 3, unauthenticated: 2 });
+    await h.gateway.close();
+    expect(limiterIsEmpty(limiter)).toBe(true);
+    held.splice(0).forEach((resolve) => resolve()); // completes after shutdown
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(limiterIsEmpty(limiter)).toBe(true);
+  });
+
+  it("a pending upgrade completing during shutdown", async () => {
+    const limiter = observedLimiter();
+    const held: (() => void)[] = [];
+    const h = await startGateway({ limiter, upgradeGate: () => new Promise<void>((r) => held.push(r)) });
+    connect(h.url("?matchId=demo"));
+    await waitUntil(() => held.length === 1, "a pending upgrade");
+    const shutdown = h.gateway.close();
+    held.splice(0).forEach((resolve) => resolve());
+    await shutdown;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(limiterIsEmpty(limiter)).toBe(true);
+  });
+
+  it("a client aborting while its upgrade is pending", async () => {
+    const limiter = observedLimiter();
+    const held: (() => void)[] = [];
+    const h = await startGateway({ limiter, upgradeGate: () => new Promise<void>((r) => held.push(r)) });
+    const ws = connect(h.url("?matchId=demo"));
+    await waitUntil(() => held.length === 1, "a pending upgrade");
+    expect(limiter.stats().connections).toBe(1);
+    ws.terminate();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    held.splice(0).forEach((resolve) => resolve()); // the upgrade resumes after the client left
+    await waitUntil(
+      () => h.gateway.stats().pendingUpgrades === 0 && h.gateway.stats().connections === 0 && limiterIsEmpty(limiter),
+      "the slot to be released",
+    );
+  });
+
+  it("the upgrade gate failing", async () => {
+    const limiter = observedLimiter();
+    const h = await startGateway({ limiter, upgradeGate: () => Promise.reject(new Error("refused")) });
+    const ws = connect(h.url("?matchId=demo"));
+    await closed(ws);
+    await waitUntil(() => h.gateway.stats().pendingUpgrades === 0 && limiterIsEmpty(limiter), "the slot to be released");
+  });
+
+  it("a malformed handshake that ws refuses itself", async () => {
+    const limiter = observedLimiter();
+    const h = await startGateway({ limiter });
+    const net = await import("node:net");
+    const { port } = h.server.address() as AddressInfo;
+    for (let i = 0; i < 3; i += 1) {
+      await new Promise<void>((resolve) => {
+        const raw = net.connect(port, "127.0.0.1", () => {
+          raw.write("GET /ws?matchId=demo HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        });
+        raw.on("close", () => resolve());
+        raw.on("error", () => resolve());
+        raw.on("data", () => {});
+      });
+    }
+    await waitUntil(() => limiterIsEmpty(limiter), "the slots to be released");
+  });
+
+  it("a refused upgrade takes no slot", async () => {
+    const limiter = observedLimiter();
+    const h = await startGateway({ limiter, allowedOrigins: ["https://app.example.com"] });
+    expect(await refusedWith(connect(h.url("?matchId=demo"), { origin: "https://evil.example.com" }))).toBe(403);
+    h.live.available = false;
+    expect(await refusedWith(connect(h.url("?matchId=demo")))).toBe(503);
+    expect(limiterIsEmpty(limiter)).toBe(true);
   });
 });
