@@ -64,10 +64,47 @@ model User {
   updatedAt DateTime @updatedAt
 }
 
+/// A side in a match. Demo teams are seeded by migration
+/// 20261226090000_add_teams_and_players ("team1" and "team2").
+model Team {
+  id        String @id
+  name      String
+  shortName String
+
+  players        Player[]
+  matchesAsTeam1 Match[]  @relation("MatchTeam1")
+  matchesAsTeam2 Match[]  @relation("MatchTeam2")
+
+  createdAt DateTime @default(now())
+}
+
+/// A player of a team. `id` is the id the simulator writes into Ball and
+/// MatchState (e.g. "team1-p07"): those columns stay plain text, so ball
+/// history never depends on this table. `slot` is the batting-order slot
+/// (1-11) of the demo roster.
+model Player {
+  id     String @id
+  name   String
+  teamId String
+  slot   Int
+  team   Team   @relation(fields: [teamId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@unique([teamId, slot])
+}
+
 model Match {
   id     String      @id
   name   String
   status MatchStatus @default(UPCOMING)
+
+  /// Bats in odd innings (1, 3, ...). Null for matches created before teams existed.
+  team1Id String?
+  /// Bats in even innings (2, 4, ...).
+  team2Id String?
+  team1   Team?   @relation("MatchTeam1", fields: [team1Id], references: [id])
+  team2   Team?   @relation("MatchTeam2", fields: [team2Id], references: [id])
 
   balls        Ball[]
   predictions  Prediction[]

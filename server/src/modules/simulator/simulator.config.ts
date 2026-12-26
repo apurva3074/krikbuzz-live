@@ -42,11 +42,22 @@ export const DEMO_TEAM_SIZE = 11;
 const DEMO_BOWLER_SLOTS = [7, 8, 9, 10, 11];
 
 /**
- * Deterministic demo player id, e.g. `team1-p01` for team 1's first player.
- * There is no player model yet; these ids exist only in delivery data.
+ * Ids of the demo match's Team rows. Team and player names live only in the
+ * database (seeded by migration 20261226090000_add_teams_and_players).
+ */
+export const DEMO_TEAM_IDS = Object.freeze({ team1Id: "team1", team2Id: "team2" });
+
+/**
+ * Deterministic demo player id, e.g. `team1-p01` for team 1's first player:
+ * the Player row's id, written as is into Ball and MatchState.
  */
 export function demoPlayerId(team: 1 | 2, slot: number): string {
   return `team${team}-p${String(slot).padStart(2, "0")}`;
+}
+
+/** Which side bats in an innings: team 1 in odd innings, team 2 in even ones. */
+export function battingTeamNumber(innings: number): 1 | 2 {
+  return innings % 2 === 1 ? 1 : 2;
 }
 
 /**
@@ -54,7 +65,7 @@ export function demoPlayerId(team: 1 | 2, slot: number): string {
  * even ones; the other side's slots 7-11 bowl.
  */
 export function createDemoRoster(innings: number): InningsRoster {
-  const battingTeam = innings % 2 === 1 ? 1 : 2;
+  const battingTeam = battingTeamNumber(innings);
   const bowlingTeam = battingTeam === 1 ? 2 : 1;
   return {
     battingOrder: Array.from({ length: DEMO_TEAM_SIZE }, (_, i) => demoPlayerId(battingTeam, i + 1)),
