@@ -33,8 +33,15 @@ export default defineConfig({
         test: {
           name: "integration",
           include: ["tests/integration/**/*.test.ts"],
-          // Never inherit DATABASE_URL from the shell: only .env.test counts.
-          env: { ...testEnv, NODE_ENV: "test", DATABASE_URL: testEnv.DATABASE_URL ?? "" },
+          // Never inherit DATABASE_URL or the test host allowlist from the
+          // shell: only .env.test counts (an unset value fails the guard closed).
+          env: {
+            ...testEnv,
+            NODE_ENV: "test",
+            DATABASE_URL: testEnv.DATABASE_URL ?? "",
+            TEST_DATABASE_EXPECTED_HOST: testEnv.TEST_DATABASE_EXPECTED_HOST ?? "",
+            TEST_DATABASE_PROTECTED_HOSTS: testEnv.TEST_DATABASE_PROTECTED_HOSTS ?? "",
+          },
           // Mandatory database safety guard (see tests/support/test-db-guard.ts).
           globalSetup: ["tests/support/integration-global-setup.ts"],
           setupFiles: ["tests/support/integration-setup.ts"],

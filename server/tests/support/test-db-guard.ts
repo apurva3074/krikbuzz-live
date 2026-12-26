@@ -9,7 +9,27 @@ import { parse } from "dotenv";
  * it is invoked from the integration project's globalSetup and setupFiles.
  *
  * Error messages deliberately never include connection strings, because
- * they contain credentials. Only database names are reported.
+ * they contain credentials. Only database names are reported (never hosts).
+ *
+ * HOST ALLOWLIST (TEST_DATABASE_EXPECTED_HOST, TEST_DATABASE_PROTECTED_HOSTS,
+ * both required in server/.env.test; the guard fails closed without them):
+ * the target's host must equal the declared test host, and the declared test
+ * host must not be a protected host. Protected = TEST_DATABASE_PROTECTED_HOSTS
+ * (development and production hostnames) plus the hosts of the development
+ * URLs in server/.env. Hosts are compared case-insensitively, with Neon's
+ * "-pooler" suffix removed, so the pooled and direct endpoints of one compute
+ * count as the same host.
+ *
+ * What this proves: every destructive test operation targets the host you
+ * declared as the test host, and that host is none of the hosts you declared
+ * (or configured locally) as development or production. On Neon a hostname
+ * names one compute endpoint, which belongs to one branch.
+ *
+ * What it does NOT prove: that the declared host really is your test branch
+ * (the declaration is only as correct as you made it), that the protected
+ * list is complete, or anything about the data in the database. Separate
+ * variable names never prove separate Neon branches; check the endpoint in
+ * the Neon console when you set these values.
  */
 
 export interface DatabaseTarget {
@@ -25,6 +45,70 @@ export class UnsafeTestDatabaseError extends Error {
   constructor(reason: string) {
     super(`Refusing to run integration tests: ${reason}`);
     this.name = "UnsafeTestDatabaseError";
+  }
+}
+
+/** A hostname as the guard compares it: trimmed, lower-cased, without Neon's "-pooler" suffix. */
+export function normalizeHost(host: string): string {
+  return host.trim().toLowerCase().replace(/-pooler(?=\.)/, "");
+}
+
+/** The raw values of the host allowlist, as configured (undefined = not set). */
+export interface TestHostPolicy {
+  /** TEST_DATABASE_EXPECTED_HOST: the one hostname the test database may be on. */
+  expectedHost: string | undefined;
+  /** TEST_DATABASE_PROTECTED_HOSTS: comma-separated development and production hostnames. */
+  protectedHosts: string | undefined;
+}
+
+/** Reads the host allowlist from an environment-like record (process.env or a parsed .env.test). */
+export function readTestHostPolicy(source: Record<string, string | undefined>): TestHostPolicy {
+  return { expectedHost: source.TEST_DATABASE_EXPECTED_HOST, protectedHosts: source.TEST_DATABASE_PROTECTED_HOSTS };
+}
+
+/** A bare hostname: no scheme, credentials, port, path or whitespace inside. */
+function isBareHostname(value: string): boolean {
+  return /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/i.test(value);
+}
+
+function checkHosts(target: DatabaseTarget, policy: TestHostPolicy, protectedUrls: ReadonlyArray<string | undefined>): void {
+  const expectedRaw = policy.expectedHost?.trim() ?? "";
+  if (expectedRaw === "") {
+    throw new UnsafeTestDatabaseError(
+      "TEST_DATABASE_EXPECTED_HOST is not set. Set it in server/.env.test to the hostname of the dedicated test database.",
+    );
+  }
+  if (!isBareHostname(expectedRaw)) {
+    throw new UnsafeTestDatabaseError("TEST_DATABASE_EXPECTED_HOST must be a bare hostname (no scheme, credentials, port or path).");
+  }
+  const protectedList = (policy.protectedHosts ?? "")
+    .split(",")
+    .map((host) => host.trim())
+    .filter((host) => host.length > 0);
+  if (protectedList.length === 0) {
+    throw new UnsafeTestDatabaseError(
+      "TEST_DATABASE_PROTECTED_HOSTS is not set. Set it in server/.env.test to the development and production database hostnames, comma-separated.",
+    );
+  }
+  if (!protectedList.every(isBareHostname)) {
+    throw new UnsafeTestDatabaseError("TEST_DATABASE_PROTECTED_HOSTS must list bare hostnames only (no scheme, credentials, port or path).");
+  }
+
+  const expected = normalizeHost(expectedRaw);
+  const protectedHosts = new Set(protectedList.map(normalizeHost));
+  for (const url of protectedUrls) {
+    if (!url) continue;
+    try {
+      protectedHosts.add(parseDatabaseUrl(url).host);
+    } catch {
+      // An unparseable development URL names no host to protect.
+    }
+  }
+  if (protectedHosts.has(expected)) {
+    throw new UnsafeTestDatabaseError("TEST_DATABASE_EXPECTED_HOST is a protected (development or production) host.");
+  }
+  if (target.host !== expected) {
+    throw new UnsafeTestDatabaseError("the test database URL's host does not match TEST_DATABASE_EXPECTED_HOST.");
   }
 }
 
@@ -49,19 +133,22 @@ export function parseDatabaseUrl(url: string): DatabaseTarget {
 
   // Neon exposes the same database through a pooled ("-pooler") and a direct
   // hostname; treat both as the same server.
-  const host = parsed.hostname.toLowerCase().replace(/-pooler(?=\.)/, "");
+  const host = normalizeHost(parsed.hostname);
 
   return { host, database };
 }
 
 /**
- * Throws unless `testUrl` points at a database whose name ends in "_test"
- * and which is not the same database as any of `protectedUrls`
- * (the development database).
+ * Throws unless `testUrl` points at a database whose name ends in "_test",
+ * on exactly the host the allowlist declares as the test host (which must not
+ * be a protected host), and which is not the same database as any of
+ * `protectedUrls` (the development database). Fails closed when any required
+ * value is missing.
  */
 export function assertSafeTestDatabase(
   testUrl: string | undefined,
   protectedUrls: ReadonlyArray<string | undefined>,
+  policy: TestHostPolicy,
 ): DatabaseTarget {
   if (!testUrl) {
     throw new UnsafeTestDatabaseError(
@@ -77,6 +164,8 @@ export function assertSafeTestDatabase(
       `database "${target.database}" does not end in "${TEST_DB_SUFFIX}".`,
     );
   }
+
+  checkHosts(target, policy, protectedUrls);
 
   for (const protectedUrl of protectedUrls) {
     if (!protectedUrl) continue;

@@ -6,4 +6,4 @@ development notes for Krikbuzz Live.
 
 ## Contents
 
-- [Authentication & Authorization](authentication.md) — API, admin promotion CLI, known limitations.
+- [Authentication & Authorization](authentication.md) — API, admin promotion CLI, test database guard, known limitations.

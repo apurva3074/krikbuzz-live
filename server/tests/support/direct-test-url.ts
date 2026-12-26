@@ -1,5 +1,5 @@
 import { resolveDirectDatabaseUrl } from "../../src/modules/simulator/simulator.leadership.js";
-import { assertSafeTestDatabase, readEnvFile } from "./test-db-guard.js";
+import { assertSafeTestDatabase, readEnvFile, readTestHostPolicy } from "./test-db-guard.js";
 
 /**
  * The direct (non-pooled) URL of the dedicated TEST database, for tests that
@@ -19,7 +19,7 @@ export function directTestUrl(): string {
     pooled.hostname = pooled.hostname.replace("-pooler", "");
     url = pooled.toString();
   }
-  assertSafeTestDatabase(url, [devEnv.DATABASE_URL, devEnv.DIRECT_DATABASE_URL]);
+  assertSafeTestDatabase(url, [devEnv.DATABASE_URL, devEnv.DIRECT_DATABASE_URL], readTestHostPolicy(process.env));
   const resolved = resolveDirectDatabaseUrl(url);
   if (!resolved.ok) throw new Error(`Test direct URL unusable: ${resolved.reason}`);
   return resolved.url;

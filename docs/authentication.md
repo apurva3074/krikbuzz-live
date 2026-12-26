@@ -123,9 +123,29 @@ in the database (see limitations).
 
 - `npm run test:unit` — no database (Prisma mocked or unreachable placeholder).
 - `npm run test:integration` — **only** against the database in
-  `server/.env.test`, whose name must end in `_test` and differ from the
-  development database. A guard enforces this before any test runs and again
-  before every table reset. Apply migrations to it with `npm run db:deploy:test`.
+  `server/.env.test`. A guard enforces all of the following before any test
+  runs, in every test worker, before every table reset and before
+  `npm run db:deploy:test` (which applies migrations to it):
+  - the database name ends in `_test` and is not the development database;
+  - `TEST_DATABASE_EXPECTED_HOST` (required in `server/.env.test`) is set to
+    a bare hostname, and the test URLs (`DATABASE_URL` and
+    `DIRECT_DATABASE_URL`) are on exactly that host;
+  - `TEST_DATABASE_PROTECTED_HOSTS` (required, comma-separated hostnames of
+    the development and production databases) is set, and the expected test
+    host is none of them, nor the host of the development URLs in
+    `server/.env`.
+
+  Hosts are compared case-insensitively, with Neon's `-pooler` suffix
+  removed. Missing values fail closed (no test runs). Error messages name
+  only database names, never hosts or credentials.
+
+  **What this proves:** destructive test operations target the host you
+  declared as the test host, which is not one you declared or configured as
+  development or production. On Neon, a hostname identifies one compute
+  endpoint, which belongs to one branch. **What it does not prove:** that the
+  declared host really is your test branch, that the protected list is
+  complete, or anything about the data. Check the endpoint in the Neon
+  console when you set these values.
 
 ## Known limitations / deferred security work
 
