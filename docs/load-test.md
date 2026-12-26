@@ -59,6 +59,29 @@ header; by default none is sent, like any non-browser client).
 
 ## Production configuration required (Render)
 
+**Database schema first.** This repository holds no Render configuration
+(no `render.yaml`, Dockerfile or Procfile), so nothing here applies migrations
+or seeds automatically. Before (or as the pre-deploy step of) each deploy, run
+with a credential allowed to migrate:
+
+1. `npx prisma migrate deploy` applies pending migrations, including
+   `20261226090000_add_teams_and_players`, which also inserts the demo teams
+   and players and links an existing demo match. The `prisma` CLI is a
+   devDependency, so it must be installed in the build environment.
+2. Optionally `npm run db:seed:teams` (after `npm run build`). It is
+   idempotent and only creates missing demo teams and players. It loads the
+   server's full configuration, so the service's environment variables must
+   be set.
+
+Build with `npm run build` (it runs `prisma generate`, then `tsc`) and start
+with `npm start`. The server needs the generated client at runtime. It is
+generated into `src/generated` (git-ignored) on the build machine, and `tsc`
+does not copy Prisma's native query engine into `dist/`: the compiled client
+loads it from the generator's output directory. Build and run in the same
+directory, as a Render web service does, and confirm on the first deploy that
+the server starts (this was not verified locally, because starting the server
+would run the simulator against a real database).
+
 Set these on the Render service. The script does not set them.
 
 | Variable | Value | Why |

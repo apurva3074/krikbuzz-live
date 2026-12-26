@@ -57,10 +57,22 @@ export interface SimulatorTransactionClient {
   $queryRaw<T = unknown>(query: TemplateStringsArray, ...values: unknown[]): Promise<T>;
 }
 
+/** The two sides of a match: team 1 bats in odd innings, team 2 in even ones. */
+export interface MatchTeams {
+  team1Id: string;
+  team2Id: string;
+}
+
 export interface SimulatorDatabase {
   match: {
-    create(args: { data: { id: string; name: string; state: { create: MatchStateUpdateData } } }): Promise<unknown>;
-    updateMany(args: { where: { id: string }; data: { status: MatchStatus } }): Promise<{ count: number }>;
+    create(args: {
+      data: { id: string; name: string; team1Id?: string; team2Id?: string; state: { create: MatchStateUpdateData } };
+    }): Promise<unknown>;
+    updateMany(
+      args:
+        | { where: { id: string }; data: { status: MatchStatus } }
+        | { where: { id: string; team1Id: null; team2Id: null }; data: MatchTeams },
+    ): Promise<{ count: number }>;
   };
   matchState: Pick<SimulatorTransactionClient["matchState"], "findUnique">;
   ball: Pick<SimulatorTransactionClient["ball"], "findMany">;
@@ -267,22 +279,45 @@ function checkPersistRequest({ matchId, expectedLastSeq, delivery, nextState }: 
 
 export function createSimulatorRepository(db: SimulatorDatabase) {
   /**
-   * Creates a Match (status UPCOMING) with its opening MatchState (loop 1,
-   * innings 1, lastSeq 0, no target) in one nested create, so either both
-   * rows exist or neither does. Returns the opening state.
+   * Creates a Match (status UPCOMING), with its teams when given, and its
+   * opening MatchState (loop 1, innings 1, lastSeq 0, no target) in one
+   * nested create, so either both rows exist or neither does. Returns the
+   * opening state. A team id without a Team row is TEAMS_NOT_FOUND.
    */
-  async function createMatchWithState(params: { matchId: string; name: string }): Promise<InningsState> {
+  async function createMatchWithState(params: { matchId: string; name: string; teams?: MatchTeams }): Promise<InningsState> {
     const opening = openingInningsState({ matchId: params.matchId, loopNo: 1, innings: 1, lastSeq: 0, target: null });
     const stateData = toMatchStateUpdateData(opening, DEMO_INNINGS_CONFIG);
     try {
-      await db.match.create({ data: { id: params.matchId, name: params.name, state: { create: stateData } } });
+      await db.match.create({ data: { id: params.matchId, name: params.name, ...params.teams, state: { create: stateData } } });
     } catch (error) {
       if (isKnownPrismaError(error, "P2002")) {
         throw new SimulatorRepositoryError("MATCH_ALREADY_EXISTS", `Match ${params.matchId} already exists`, { cause: error });
       }
+      if (isKnownPrismaError(error, "P2003")) {
+        throw new SimulatorRepositoryError("TEAMS_NOT_FOUND", `The teams of match ${params.matchId} do not exist`, { cause: error });
+      }
       throw databaseError(`creating match ${params.matchId}`, error);
     }
     return opening;
+  }
+
+  /**
+   * Sets the match's teams only if it has none yet (team1Id and team2Id both
+   * null): a conditional update, so it never overwrites an assignment and is
+   * safe to repeat. Touches only Match (team ids and updatedAt): never its
+   * MatchState or Ball rows. Returns whether it assigned them.
+   */
+  async function assignMatchTeams(matchId: string, teams: MatchTeams): Promise<"assigned" | "unchanged"> {
+    let count: number;
+    try {
+      ({ count } = await db.match.updateMany({ where: { id: matchId, team1Id: null, team2Id: null }, data: teams }));
+    } catch (error) {
+      if (isKnownPrismaError(error, "P2003")) {
+        throw new SimulatorRepositoryError("TEAMS_NOT_FOUND", `The teams for match ${matchId} do not exist`, { cause: error });
+      }
+      throw databaseError(`assigning the teams of match ${matchId}`, error);
+    }
+    return count === 1 ? "assigned" : "unchanged";
   }
 
   /** The persisted state and config, or null when the match has no MatchState. */
@@ -530,6 +565,7 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
 
   return {
     createMatchWithState,
+    assignMatchTeams,
     loadState,
     loadAllDeliveries,
     loadDeliveriesAfter,

@@ -8,6 +8,7 @@ import { DEMO_MATCH_ID } from "../../src/modules/simulator/simulator.config.js";
 import { createSimulatorOrchestrator } from "../../src/modules/simulator/simulator.orchestrator.js";
 import { createSeededRandom } from "../../src/modules/simulator/simulator.random.js";
 import { createSimulatorRepository } from "../../src/modules/simulator/simulator.repository.js";
+import { DEMO_TEAMS } from "../../src/modules/teams/teams.demo.js";
 import { prisma, resetDatabase } from "../support/db.js";
 import { seedHistory } from "../support/seed-history.js";
 import { simulateMatch } from "../support/simulated-match.js";
@@ -20,6 +21,11 @@ import { simulateMatch } from "../support/simulated-match.js";
 vi.setConfig({ testTimeout: 60_000 });
 
 const repo = createSimulatorRepository(prisma);
+/** The seeded player names (migration 20261226090000_add_teams_and_players). */
+const NAMES = (() => {
+  const byId = new Map(DEMO_TEAMS.flatMap((t) => t.players.map((p) => [p.id, p.name] as const)));
+  return { nameOf: (id: string) => byId.get(id) ?? null };
+})();
 const range = (from: number, to: number) => Array.from({ length: Math.max(0, to - from + 1) }, (_, i) => from + i);
 
 async function tokenFor(role: "FAN" | "ADMIN"): Promise<string> {
@@ -57,7 +63,8 @@ describe("GET /api/matches (PostgreSQL)", () => {
         id: "list-it",
         name: "Replay IT",
         status: "UPCOMING",
-        teams: [],
+        teams: [], // a match created without teams
+        battingTeamId: null,
         innings: state.innings,
         runs: state.runs,
         wickets: state.wickets,
@@ -72,7 +79,19 @@ describe("GET /api/matches (PostgreSQL)", () => {
     await prisma.match.create({ data: { id: "bare-it", name: "Bare" } });
     const res = await request(createApp()).get("/api/matches");
     expect(res.body.matches).toEqual([
-      { id: "bare-it", name: "Bare", status: "UPCOMING", teams: [], innings: null, runs: null, wickets: null, legalBalls: null, runRate: null, lastSeq: null },
+      {
+        id: "bare-it",
+        name: "Bare",
+        status: "UPCOMING",
+        teams: [],
+        battingTeamId: null,
+        innings: null,
+        runs: null,
+        wickets: null,
+        legalBalls: null,
+        runRate: null,
+        lastSeq: null,
+      },
     ]);
   });
 });
@@ -85,7 +104,7 @@ describe("GET /api/matches/:id/balls (PostgreSQL)", () => {
     const res = await request(createApp()).get("/api/matches/balls-it/balls");
     expect(res.status).toBe(200);
     expect(res.body.balls.map((b: { seq: number }) => b.seq)).toEqual(range(1, 1_200));
-    expect(res.body.balls[0]).toEqual(toBallEvent(LONG.deliveries[0]!));
+    expect(res.body.balls[0]).toEqual(toBallEvent(LONG.deliveries[0]!, NAMES)); // with the players' names
   });
 
   it("returns only the balls after since", async () => {
@@ -146,7 +165,7 @@ describe("POST /api/matches/:id/simulate (PostgreSQL)", () => {
       expect(second.body.ball.seq).toBe(2);
 
       const stored = await repo.loadDeliveriesAfter(DEMO_MATCH_ID, 0, 10);
-      expect(stored.map((d) => toBallEvent(d))).toEqual([first.body.ball, second.body.ball]);
+      expect(stored.map((d) => toBallEvent(d, NAMES))).toEqual([first.body.ball, second.body.ball]);
       expect((await prisma.matchState.findUniqueOrThrow({ where: { matchId: DEMO_MATCH_ID } })).lastSeq).toBe(2);
 
       expect((await request(app).post("/api/matches/no-such-match/simulate").set("Authorization", admin)).status).toBe(404);

@@ -285,6 +285,7 @@ describe("cancellation and transaction cleanup", () => {
           },
         }),
       createMatchWithState: (p) => repo.createMatchWithState(p),
+      assignMatchTeams: (id, t) => repo.assignMatchTeams(id, t),
       updateMatchStatus: (id, s) => repo.updateMatchStatus(id, s),
       persistDelivery: (p) => repo.persistDelivery(p),
     };

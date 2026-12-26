@@ -13,7 +13,7 @@ query: `src/modules/matches/matches.catalog.ts`. Errors use the shared shape
 ## `GET /api/matches`
 
 Every match, oldest first (then by id), read in **one** SQL statement
-(`Match LEFT JOIN MatchState`): no per-match query.
+(`Match LEFT JOIN MatchState` and its two `Team`s): no per-match query.
 
 ```json
 {
@@ -22,7 +22,11 @@ Every match, oldest first (then by id), read in **one** SQL statement
       "id": "demo",
       "name": "Krikbuzz Live Demo Match",
       "status": "LIVE",
-      "teams": [],
+      "teams": [
+        { "id": "team1", "name": "Coastal Comets", "shortName": "COM", "batting": true },
+        { "id": "team2", "name": "Highland Hawks", "shortName": "HAW", "batting": false }
+      ],
+      "battingTeamId": "team1",
       "innings": 1,
       "runs": 42,
       "wickets": 2,
@@ -37,20 +41,30 @@ Every match, oldest first (then by id), read in **one** SQL statement
 | Field | Source |
 |---|---|
 | `id`, `name`, `status` | `Match` (`status`: `UPCOMING`, `LIVE` or `COMPLETED`) |
-| `teams` | **always `[]`**: this schema persists no teams (no `Team` table, no team columns on `Match`). It is never filled with invented names. |
+| `teams` | the match's persisted sides (`Match.team1Id`/`team2Id` joined to `Team`), team 1 first. Each is `{ id, name, shortName, batting }`. A side the match has no team for is left out, never invented: a match without teams has `[]` |
+| `teams[].batting`, `battingTeamId` | the side batting in the **current innings**, from `MatchState.innings`: team 1 bats in odd innings (1, 3, …), team 2 in even ones (the rule the simulator's roster and the schema use). `battingTeamId` is that side's id, or `null` without a `MatchState` or when that side has no team |
 | `innings`, `runs`, `wickets`, `legalBalls`, `lastSeq` | `MatchState`: the persisted live innings state (`lastSeq` = seq of the latest persisted ball, `0` before the first) |
 | `runRate` | derived: `runs × 6 / legalBalls`, rounded to 2 decimals; `0` before the first legal ball |
 
 A match without a `MatchState` row has `null` for `innings`, `runs`,
-`wickets`, `legalBalls`, `runRate` and `lastSeq` (never invented values).
-The simulator always creates both rows together, so this happens only for
-matches created some other way. No matches: `{ "matches": [] }`.
+`wickets`, `legalBalls`, `runRate`, `lastSeq` and `battingTeamId` (never
+invented values). The simulator always creates both rows together, so this
+happens only for matches created some other way. No matches:
+`{ "matches": [] }`.
 
 ## `GET /api/matches/:id/balls?since=<seq>`
 
 Every stored ball of the match with `seq > since`, ascending, as the same
 `ball` events the WebSocket sends (`type: "ball"`, integer `seq`, and the
 delivery fields; see `realtime.messages.ts`).
+
+Each ball also names its players, next to the unchanged ids:
+`strikerName`, `nonStrikerName`, `bowlerName`, and `playerOutName` (the
+dismissed player, on a wicket; `null` otherwise). The four fields are always
+present; a name is `null` when its id has no `Player` row or names are
+briefly unavailable (the ball itself is never delayed or dropped for a
+name). Names are loaded with one batched, cached query per page, never one
+query per ball.
 
 ```json
 { "balls": [ { "type": "ball", "matchId": "demo", "seq": 1, "...": "..." } ] }
@@ -128,3 +142,35 @@ several instances behind a load balancer, a request that lands on a
 non-leader gets `503` and should be retried; routing it to the leader would
 need a cross-instance command channel, which does not exist (see the
 implementation report).
+
+## Teams and players
+
+`Team` and `Player` (migration `20261226090000_add_teams_and_players`) hold
+display data only. A player's `id` is exactly the id the simulator writes into
+`Ball` and `MatchState` (`team1-p01` … `team2-p11`), and those columns have no
+foreign key to `Player`, so ball history never depends on these rows.
+
+The demo match's teams are `team1` (Coastal Comets, COM) and `team2`
+(Highland Hawks, HAW), 11 players each; all names are fictional. The canonical
+list is `src/modules/teams/teams.demo.ts`, and a unit test keeps it identical
+to the rows the migration inserts.
+
+- **Seeding.** The migration inserts the teams and players. To create any
+  that are missing (for example after one was removed), run
+  `npm run db:seed:teams` (compiled; `npm run db:seed:teams:dev` with
+  tsx). It is idempotent: it creates missing rows by their fixed ids, never
+  modifies an existing row, never touches matches, scores or ball history,
+  and refuses, writing nothing, when an existing player conflicts (a demo id
+  on another team or slot, or another player in a demo slot). It uses
+  `DATABASE_URL` from the server's validated configuration, so in production
+  the server's other required variables (including `WS_ALLOWED_ORIGINS`)
+  must be set too.
+- **The demo match.** The simulator creates a new demo match with `team1Id
+  = team1` and `team2Id = team2`. An existing demo match without teams (created
+  before teams existed) gets them when the simulator recovers it, before
+  marking it LIVE. This is a conditional update that never overwrites an
+  existing assignment, never touches `MatchState` or `Ball`, and is a no-op
+  when repeated. The migration links an existing demo match the same way. If
+  the `Team` rows are missing, creating a **new** demo match halts the
+  simulator with `TEAMS_NOT_FOUND` (run `npm run db:seed:teams`). Linking an
+  **existing** match only logs a warning and simulation continues.

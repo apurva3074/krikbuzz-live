@@ -11,6 +11,8 @@ import { createFeedManager, type FeedManager } from "../../src/modules/realtime/
 import { attachRealtimeGateway, CLOSE_CODES, type Gateway } from "../../src/modules/realtime/realtime.gateway.js";
 import { type BallNotificationListener, startBallNotificationListener } from "../../src/modules/realtime/realtime.listener.js";
 import { createSimulatorRepository } from "../../src/modules/simulator/simulator.repository.js";
+import { createPlayerDirectory } from "../../src/modules/teams/players.directory.js";
+import { DEMO_TEAMS } from "../../src/modules/teams/teams.demo.js";
 import { prisma, resetDatabase } from "../support/db.js";
 import { directTestUrl } from "../support/direct-test-url.js";
 import { seedHistory } from "../support/seed-history.js";
@@ -97,7 +99,7 @@ beforeEach(async () => {
   server = createServer(createApp());
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   baseUrl = `ws://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  feeds = createFeedManager({ store: repo, log: () => {} });
+  feeds = createFeedManager({ store: repo, players: createPlayerDirectory(prisma), log: () => {} });
   listener = startBallNotificationListener({
     connectionString: directTestUrl(),
     name: "gateway-it",
@@ -157,6 +159,30 @@ describe("public WebSocket gateway with PostgreSQL", () => {
     for (let i = 0; i < 3; i += 1) await persistNext();
     await waitUntil(() => balls(client).length === 7, "live balls after resumed");
     expect(balls(client)).toEqual(range(7, 13));
+  });
+
+  it("names striker, non-striker, bowler and the dismissed player in replayed and live balls alike", async () => {
+    const NAME = new Map(DEMO_TEAMS.flatMap((t) => t.players.map((p) => [p.id, p.name] as const)));
+    const named = (m: Client["received"][number]) =>
+      m.strikerName === NAME.get(m.strikerId as string) &&
+      m.nonStrikerName === NAME.get(m.nonStrikerId as string) &&
+      m.bowlerName === NAME.get(m.bowlerId as string) &&
+      m.playerOutName === (m.playerOutId === null ? null : NAME.get(m.playerOutId as string));
+    for (let i = 0; i < 25; i += 1) await persistNext();
+    const client = await connect(`?matchId=${MATCH_ID}&since=0`);
+    await waitUntil(() => client.received.some((m) => m.type === "resumed"), "resumed");
+    for (let i = 0; i < 10; i += 1) await persistNext();
+    await waitUntil(() => balls(client).length === 35, "ten live balls");
+
+    const all = client.received.filter((m) => m.type === "ball");
+    const resumedAt = client.received.findIndex((m) => m.type === "resumed");
+    const replayed = client.received.slice(0, resumedAt);
+    const live = client.received.slice(resumedAt + 1);
+    expect(replayed).toHaveLength(25);
+    expect(live).toHaveLength(10);
+    expect(all.every(named)).toBe(true);
+    expect(Object.keys(live[0]!).sort()).toEqual(Object.keys(replayed[0]!).sort());
+    expect(all.some((m) => m.playerOutId !== null)).toBe(MATCH.deliveries.slice(0, 35).some((d) => d.playerOutId !== null));
   });
 
   it("closes an unknown match with 4404", async () => {

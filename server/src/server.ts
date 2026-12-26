@@ -9,6 +9,7 @@ import { startBallNotificationListenerFromEnv } from "./modules/realtime/realtim
 import { startSimulatorLeadership } from "./modules/simulator/simulator.leadership.js";
 import { createSimulatorOrchestrator } from "./modules/simulator/simulator.orchestrator.js";
 import { createSimulatorRepository } from "./modules/simulator/simulator.repository.js";
+import { createPlayerDirectory } from "./modules/teams/players.directory.js";
 import { startServer } from "./startServer.js";
 
 /** Error class and code only (e.g. "Error (EADDRINUSE)"); never messages or values. */
@@ -24,6 +25,9 @@ try {
   // these touches no database.
   const simulatorRepository = createSimulatorRepository(simulatorPrisma);
   const realtimeRepository = createSimulatorRepository(prisma);
+  // Player names for every ball event (REST history, replays, live balls): one
+  // cache on the main pool, shared by the HTTP routes and the feeds.
+  const players = createPlayerDirectory(prisma);
   // The demo match runs only while this process holds simulator leadership.
   // POST /api/matches/:id/simulate hands it manual deliveries (503 unless it is running here).
   const orchestrator = createSimulatorOrchestrator({
@@ -40,6 +44,7 @@ try {
         matches: {
           store: realtimeRepository,
           commands: orchestrator,
+          players,
           maxConcurrentHistoryReads: env.HTTP_MAX_CONCURRENT_BALL_HISTORY_READS,
         },
       }),
@@ -59,6 +64,7 @@ try {
   // bounded replays and one admission budget for subscribers' reads.
   const feeds = createFeedManager({
     store: realtimeRepository,
+    players,
     retryRandom: Math.random,
     limits: {
       maxRecoveryBacklog: env.WS_MAX_RECOVERY_BACKLOG,

@@ -574,6 +574,7 @@ describe("leadership cancellation during startup recovery", () => {
       store: {
         readRecoveryHistory: (id, visitor) => (record("readRecoveryHistory"), store.readRecoveryHistory(id, visitor)),
         createMatchWithState: (p) => (record("createMatchWithState"), store.createMatchWithState(p)),
+        assignMatchTeams: (id, t) => (record("assignMatchTeams"), store.assignMatchTeams(id, t)),
         updateMatchStatus: (id, st) => (record("updateMatchStatus"), store.updateMatchStatus(id, st)),
         persistDelivery: (p) => (record("persistDelivery"), store.persistDelivery(p)),
       },
@@ -717,7 +718,8 @@ describe("leadership cancellation during startup recovery", () => {
     const orchestrator = createSimulatorOrchestrator({ repository: recorded.store, random: createSeededRandom(1), log: () => {} });
     const done = orchestrator.run(controller.signal);
     await vi.advanceTimersByTimeAsync(0);
-    expect(recorded.calls.map((c) => c.method)).toEqual(["readRecoveryHistory", "createMatchWithState", "updateMatchStatus"]);
+    // Teams are assigned (a no-op for a match just created with them) before it is marked LIVE.
+    expect(recorded.calls.map((c) => c.method)).toEqual(["readRecoveryHistory", "createMatchWithState", "assignMatchTeams", "updateMatchStatus"]);
     expect(store.status).toBe("LIVE");
     controller.abort();
     await done;
@@ -1062,5 +1064,100 @@ describe("manual deliveries (POST /api/matches/:id/simulate)", () => {
     expect(store.balls.at(-1)!.seq).toBe(6);
     await stop(run);
     expectContinuousHistory(store);
+  });
+});
+
+describe("demo match teams", () => {
+  it("creates a new demo match with team1 and team2", async () => {
+    const store = new MemorySimulatorStore();
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.calls.create).toBe(1);
+    expect(store.teams).toEqual({ team1Id: "team1", team2Id: "team2" });
+    expect(run.orchestrator.status).toBe("running");
+    await stop(run);
+  });
+
+  it("gives an existing demo match without teams its teams before marking it LIVE, leaving history and score untouched", async () => {
+    const { state, deliveries } = persistedMatch(40);
+    const store = new MemorySimulatorStore().seed(state, deliveries);
+    let statusAtAssignment: string | null = null;
+    store.beforeAssignTeams = () => {
+      statusAtAssignment = store.status;
+    };
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(store.teams).toEqual({ team1Id: "team1", team2Id: "team2" });
+    expect(statusAtAssignment).toBe("UPCOMING"); // assigned before LIVE
+    expect(store.status).toBe("LIVE");
+    expect(store.state).toEqual(state); // MatchState untouched
+    expect(store.balls).toEqual(deliveries); // history untouched
+    expect(run.orchestrator.state).toEqual(state);
+    await stop(run);
+  });
+
+  it("never overwrites an existing assignment, and repeating recovery is a no-op", async () => {
+    const { state, deliveries } = persistedMatch(10);
+    const store = new MemorySimulatorStore().seed(state, deliveries);
+    store.teams = { team1Id: "team2", team2Id: "team1" }; // deliberately assigned otherwise
+    for (let term = 0; term < 2; term += 1) {
+      const run = startRun(store);
+      await vi.advanceTimersByTimeAsync(0);
+      await stop(run);
+    }
+    expect(store.teams).toEqual({ team1Id: "team2", team2Id: "team1" });
+    expect(store.calls.assignTeams).toBe(2);
+  });
+
+  it("keeps simulating when the teams cannot be assigned (missing Team rows): teams are display data", async () => {
+    const { state, deliveries } = persistedMatch(10);
+    const store = new MemorySimulatorStore().seed(state, deliveries);
+    store.knownTeams = new Set();
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(TICK);
+    expect(run.orchestrator.status).toBe("running");
+    expect(store.teams).toEqual({ team1Id: null, team2Id: null });
+    expect(store.balls).toHaveLength(11); // the next ball was still bowled
+    expect(run.logs.some((line) => line.includes("could not assign teams") && line.includes("db:seed:teams"))).toBe(true);
+    await stop(run);
+  });
+
+  it("halts instead of creating a demo match whose Team rows are missing", async () => {
+    const store = new MemorySimulatorStore();
+    store.knownTeams = new Set();
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(run.orchestrator.status).toBe("halted");
+    expect(run.orchestrator.haltReason).toMatch(/TEAMS_NOT_FOUND/);
+    expect(store.matchExists).toBe(false);
+    await stop(run);
+  });
+
+  it("assigns no teams once leadership is lost during recovery", async () => {
+    const { state, deliveries } = persistedMatch(10);
+    const store = new MemorySimulatorStore().seed(state, deliveries);
+    const gate = deferred();
+    store.beforeSnapshot = () => gate.promise;
+    const run = startRun(store);
+    await vi.advanceTimersByTimeAsync(0);
+    run.controller.abort();
+    gate.resolve();
+    await run.done;
+    expect(store.calls.assignTeams).toBe(0);
+    expect(store.teams).toEqual({ team1Id: null, team2Id: null });
+  });
+
+  it("gives a match other than the demo match no teams unless configured", async () => {
+    const store = new MemorySimulatorStore();
+    const orchestrator = createSimulatorOrchestrator({ repository: store, random: createSeededRandom(1), matchId: "other", log: () => {} });
+    const controller = new AbortController();
+    const done = orchestrator.run(controller.signal);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.teams).toEqual({ team1Id: null, team2Id: null });
+    expect(store.calls.assignTeams).toBe(0);
+    controller.abort();
+    await vi.runOnlyPendingTimersAsync();
+    await done;
   });
 });

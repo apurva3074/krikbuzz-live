@@ -65,6 +65,14 @@ All are JSON text frames: `ready`, `resumed` and `ball` (exact fields in
 that never resets across innings or loops. The client's **cursor** is the
 `seq` of the last ball it applied.
 
+Every `ball`, replayed or live (and in `GET /api/matches/:id/balls`), has the
+same fields. Next to the unchanged player ids it carries display names:
+`strikerName`, `nonStrikerName`, `bowlerName`, and `playerOutName` (the
+dismissed player on a wicket, otherwise `null`). A name is `null` when its id
+has no `Player` row or names are briefly unavailable; delivery never waits
+for a name. The server loads names with one batched, cached query per page
+of balls (see [api.md](api.md#teams-and-players)).
+
 ### Fresh connection (no `since`)
 
 1. `ready`: a snapshot of the persisted match state after ball `lastSeq`.

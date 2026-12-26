@@ -20,9 +20,15 @@ import {
 export class MemorySimulatorStore implements SimulatorStore {
   matchExists = false;
   status: "UPCOMING" | "LIVE" | "COMPLETED" = "UPCOMING";
+  /** The match's team ids (null = none), like Match.team1Id / team2Id. */
+  teams: { team1Id: string | null; team2Id: string | null } = { team1Id: null, team2Id: null };
+  /** Team ids that exist (like Team rows); others fail with TEAMS_NOT_FOUND. */
+  knownTeams = new Set(["team1", "team2"]);
   state: InningsState | null = null;
   balls: Delivery[] = [];
-  readonly calls = { snapshot: 0, create: 0, persist: 0, persistSucceeded: 0, status: 0 };
+  readonly calls = { snapshot: 0, create: 0, persist: 0, persistSucceeded: 0, status: 0, assignTeams: 0 };
+  /** Runs before teams are assigned; may delay or throw. */
+  beforeAssignTeams: (() => Promise<void> | void) | null = null;
   /** Runs before each persist; may delay, throw, or change the store. */
   beforePersist: ((params: PersistDeliveryParams) => Promise<void> | void) | null = null;
   /** Runs after a persist was applied, before it returns; may throw (ambiguous commit). */
@@ -67,14 +73,30 @@ export class MemorySimulatorStore implements SimulatorStore {
     return "read";
   }
 
-  async createMatchWithState(params: { matchId: string; name: string }): Promise<InningsState> {
+  async createMatchWithState(params: { matchId: string; name: string; teams?: { team1Id: string; team2Id: string } }): Promise<InningsState> {
     this.calls.create += 1;
     await this.beforeCreate?.();
     if (this.matchExists) throw new SimulatorRepositoryError("MATCH_ALREADY_EXISTS", `Match ${params.matchId} already exists`);
+    if (params.teams && !(this.knownTeams.has(params.teams.team1Id) && this.knownTeams.has(params.teams.team2Id))) {
+      throw new SimulatorRepositoryError("TEAMS_NOT_FOUND", `The teams of match ${params.matchId} do not exist`);
+    }
     const opening = openingInningsState({ matchId: params.matchId, loopNo: 1, innings: 1, lastSeq: 0, target: null });
     this.matchExists = true;
+    this.teams = { team1Id: params.teams?.team1Id ?? null, team2Id: params.teams?.team2Id ?? null };
     this.state = structuredClone(opening);
     return opening;
+  }
+
+  /** The repository's conditional assignment: only when both team ids are null. */
+  async assignMatchTeams(matchId: string, teams: { team1Id: string; team2Id: string }): Promise<"assigned" | "unchanged"> {
+    this.calls.assignTeams += 1;
+    await this.beforeAssignTeams?.();
+    if (!this.matchExists || this.teams.team1Id !== null || this.teams.team2Id !== null) return "unchanged";
+    if (!(this.knownTeams.has(teams.team1Id) && this.knownTeams.has(teams.team2Id))) {
+      throw new SimulatorRepositoryError("TEAMS_NOT_FOUND", `The teams for match ${matchId} do not exist`);
+    }
+    this.teams = { ...teams };
+    return "assigned";
   }
 
   async updateMatchStatus(matchId: string, status: "UPCOMING" | "LIVE" | "COMPLETED"): Promise<void> {

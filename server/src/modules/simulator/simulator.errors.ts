@@ -63,6 +63,8 @@ export type SimulatorRepositoryErrorCode =
   | "INVALID_QUERY"
   /** loadMatchSnapshot: MatchState.lastSeq disagrees with the stored Ball history. */
   | "INCONSISTENT_SNAPSHOT"
+  /** A match's team1Id/team2Id names a Team row that does not exist (seed the teams: npm run db:seed:teams). */
+  | "TEAMS_NOT_FOUND"
   /** The process's connection pool had no free connection in time (P2024 / transaction start timeout); see cause. */
   | "POOL_EXHAUSTED"
   /** Any other database failure (constraint, trigger, timeout, connection); see cause. */

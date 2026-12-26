@@ -10,6 +10,9 @@
  *      checked after every page), or create the demo match if it has no
  *      state and no balls; then mark the match LIVE. Inconsistent or
  *      unreadable history halts the simulator without writing anything.
+ *      The demo match is created with its teams (team1/team2); an existing
+ *      match without teams gets them before it is marked LIVE (a conditional
+ *      update that never overwrites, and never touches MatchState or Ball).
  *      The read is one transaction with a 120 s timeout whose duration grows
  *      with the history: paging bounds memory, not the transaction.
  *   2. Tick every 2.5 s start-to-start (never overlapping): generate a
@@ -32,18 +35,18 @@ import { fullJitter, type RetryRandom } from "../../lib/jitter.js";
 import { applyDelivery } from "../scoring/scoring.engine.js";
 import { ScoringError } from "../scoring/scoring.errors.js";
 import type { Delivery, InningsState } from "../scoring/scoring.types.js";
-import { createDemoRoster, DEMO_INNINGS_CONFIG, DEMO_MATCH_ID, DEMO_MATCH_NAME } from "./simulator.config.js";
+import { createDemoRoster, DEMO_INNINGS_CONFIG, DEMO_MATCH_ID, DEMO_MATCH_NAME, DEMO_TEAM_IDS } from "./simulator.config.js";
 import { DeliveryGeneratorError, SimulatorRepositoryError, SimulatorStateError } from "./simulator.errors.js";
 import { generateDelivery } from "./simulator.generator.js";
 import { nextInningsState } from "./simulator.innings.js";
 import { createHistoryVerifier, type HistoryVerifier } from "./simulator.recovery.js";
-import type { SimulatorRepository } from "./simulator.repository.js";
+import type { MatchTeams, SimulatorRepository } from "./simulator.repository.js";
 import type { RandomFn } from "./simulator.types.js";
 
 /** The repository calls the orchestrator needs. */
 export type SimulatorStore = Pick<
   SimulatorRepository,
-  "readRecoveryHistory" | "createMatchWithState" | "persistDelivery" | "updateMatchStatus"
+  "readRecoveryHistory" | "createMatchWithState" | "persistDelivery" | "updateMatchStatus" | "assignMatchTeams"
 >;
 
 export interface OrchestratorTiming {
@@ -68,6 +71,12 @@ export interface OrchestratorOptions {
   random: RandomFn;
   matchId?: string;
   matchName?: string;
+  /**
+   * The match's teams: given to a newly created match, and assigned to an
+   * existing one that has none (never overwriting an assignment). Defaults
+   * to DEMO_TEAM_IDS for the demo match and to none for any other; null = none.
+   */
+  teams?: MatchTeams | null;
   timing?: Partial<OrchestratorTiming>;
   log?: (message: string) => void;
   /** Clock for scheduling; defaults to Date.now (fake-timer friendly). */
@@ -150,7 +159,11 @@ function isFatal(error: unknown): boolean {
   }
   return (
     error instanceof SimulatorRepositoryError &&
-    (error.code === "MATCH_STATE_NOT_FOUND" || error.code === "INVALID_PERSIST_REQUEST" || error.code === "MATCH_NOT_FOUND")
+    (error.code === "MATCH_STATE_NOT_FOUND" ||
+      error.code === "INVALID_PERSIST_REQUEST" ||
+      error.code === "MATCH_NOT_FOUND" ||
+      // Creating the match needs its Team rows: retrying cannot create them.
+      error.code === "TEAMS_NOT_FOUND")
   );
 }
 
@@ -183,6 +196,8 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
   const repository = options.repository;
   const matchId = options.matchId ?? DEMO_MATCH_ID;
   const matchName = options.matchName ?? DEMO_MATCH_NAME;
+  const teams: MatchTeams | null =
+    options.teams !== undefined ? options.teams : matchId === DEMO_MATCH_ID ? { ...DEMO_TEAM_IDS } : null;
   const timing: OrchestratorTiming = { ...DEFAULT_ORCHESTRATOR_TIMING, ...options.timing };
   const now = options.now ?? Date.now;
   const log = (message: string) => (options.log ?? console.log)(`[simulator] ${message}`);
@@ -212,6 +227,11 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
           cancelled("before marking the match LIVE");
           return null;
         }
+        await assignTeams(signal);
+        if (signal.aborted) {
+          cancelled("before marking the match LIVE");
+          return null;
+        }
         // Only a verified match is marked LIVE (it stays LIVE across leadership changes).
         await repository.updateMatchStatus(matchId, "LIVE");
         return recovered;
@@ -231,6 +251,24 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
       }
     }
     return null;
+  }
+
+  /**
+   * Gives a verified match that has no teams its configured ones (a match
+   * created before teams existed). Conditional, so an existing assignment is
+   * never overwritten and repeating it is a no-op. It writes only Match's
+   * team ids: never MatchState or Ball. Teams are display data, so a failure
+   * (e.g. the Team rows are missing) is logged and simulation continues.
+   */
+  async function assignTeams(signal: AbortSignal): Promise<void> {
+    if (teams === null || signal.aborted) return;
+    try {
+      const outcome = await repository.assignMatchTeams(matchId, teams);
+      if (outcome === "assigned") log(`assigned teams ${teams.team1Id} and ${teams.team2Id} to "${matchId}"`);
+    } catch (error) {
+      if (signal.aborted) return;
+      log(`could not assign teams to "${matchId}" (${describe(error)}); continuing without them (run npm run db:seed:teams)`);
+    }
   }
 
   /** Logs that recovery stopped because leadership was lost; never a failure. */
@@ -259,7 +297,7 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
       log(`match "${matchId}" has no state and no balls: creating it`);
       if (signal.aborted) return cancelled("before creating the match");
       try {
-        const opening = await repository.createMatchWithState({ matchId, name: matchName });
+        const opening = await repository.createMatchWithState({ matchId, name: matchName, ...(teams === null ? {} : { teams }) });
         log(`created match "${matchId}" at ${position(opening)}`);
         if (signal.aborted) return cancelled("after creating the match");
         return opening;
