@@ -25,7 +25,7 @@ Refused **before** the WebSocket upgrade, as plain HTTP:
 | `400` | missing or invalid `matchId` / `since` |
 | `403` | `Origin` not in `WS_ALLOWED_ORIGINS` (when configured) |
 | `429` | too many upgrade attempts from this client address (with `Retry-After`, in seconds), or too many connections from it (see [Heartbeats and limits](#heartbeats-and-limits)) |
-| `503` | live updates unavailable (no ball-notification listener, or it is reconnecting), the server is shutting down, or a server-wide connection limit is reached |
+| `503` | live updates unavailable (no ball-notification listener, or it is reconnecting), the server is shutting down, a server-wide connection limit is reached, or the server's database reads are saturated (then with `Retry-After: 5`; see [Database pools](#database-pools)) |
 
 Browsers do not expose the status of a refused upgrade to JavaScript: the
 `WebSocket` only reports an error and a `1006` close. Reconnect with backoff
@@ -98,7 +98,7 @@ abnormal close, reconnect with `since` = the last applied `seq`.
 | `1006` | connection lost / terminated (e.g. missed heartbeat) | reconnect with `since` |
 | `1009` | message over 4096 bytes | fix the client |
 | `1011` | server-side failure (database unavailable, send failed, or match history that cannot be served) | reconnect with `since`, with backoff; after repeated `1011`s on resume, reconnect **without** `since` (see below) |
-| `1013` | too slow (transport buffer over 1 MB, a send stalled, or more than 1000 balls behind while connected), or server busy (too many replays waiting) | reconnect with `since`, with backoff; far behind, the reconnect gets the snapshot (see above) |
+| `1013` | too slow (transport buffer over 1 MB, a send stalled, or more than 1000 balls behind while connected), or server busy (too many database reads waiting, or no free database connection) | reconnect with `since`, with **randomized** backoff; far behind, the reconnect gets the snapshot (see above) |
 | `4400` | malformed, binary, unexpected or repeated message | fix the client |
 | `4401` | invalid or expired token, or the token expired while connected | get a new token, then reconnect |
 | `4403` | not a FAN | — |
@@ -110,17 +110,20 @@ abnormal close, reconnect with `since` = the last applied `seq`.
 ### Server-side failures (`1011`)
 
 **Transient database outage.** Connections that are already live stay open:
-the server keeps retrying (backoff doubling from 0.5 s, capped at 10 s) and
-resumes delivery, in order, once PostgreSQL is back. New and reconnecting
-clients are not held open the same way:
+the server keeps retrying (a randomized delay of up to 0.5 s, doubling, capped
+at 10 s) and resumes delivery, in order, once PostgreSQL is back. New and
+reconnecting clients are not held open the same way:
 
 - If the user lookup during authentication fails, the connection is closed
   with `1011` at once (authentication is not retried).
 - Otherwise each database read needed to start the subscription (the
-  snapshot, then each replay page) is tried 5 times, waiting 0.5, 1, 2 and
-  4 s in between; if all fail, the connection is closed with `1011`, at
-  least about 7.5 s after the read started (plus the time the attempts
-  themselves take).
+  snapshot, then each replay page) is tried 5 times, waiting a randomized
+  delay of up to 0.5, 1, 2 and 4 s in between; if all fail, the connection is
+  closed with `1011`, up to about 7.5 s after the read started (plus the
+  time the attempts themselves take).
+- **No free database connection** is not an outage but overload: such a read
+  (or the authentication lookup) is not retried, and the connection is closed
+  with `1013` "server busy" at once, so retries cannot pile onto the pool.
 - If the outage also cuts the server's notification listener, new upgrades
   are refused with HTTP `503` instead (see above).
 
@@ -181,13 +184,16 @@ ball, until the server or the data is fixed.
     while connected. Once it is more than **1000** balls behind the server,
     it is closed with `1013` instead of being served an ever-growing backlog
     from the database; its reconnect then gets the snapshot.
-  - Replays read the database in pages of up to 500 balls. At most **16**
-    page reads run at once; up to **64** more wait, first come first served,
-    and a replay that needs a page read while the queue is full (on its
-    first page or a later one) is closed with `1013` ("server busy"); its
-    reconnect with `since` continues from the last ball it received. A slot is held only while a page is read, never while
-    waiting for a slow client, so slow clients cannot block other replays.
-    Fresh connections, snapshot fallbacks and empty replays need no slot.
+  - Replays read the database in pages of up to 500 balls. Every snapshot and
+    every replay page needs one of **8** read permits per instance; up to
+    **64** more reads wait, first come first served, and a connection whose
+    read arrives while the queue is full (at its snapshot, its first page or
+    a later one) is closed with `1013` ("server busy"); its reconnect with
+    `since` continues from the last ball it received. While the queue is
+    full, new upgrades are refused with HTTP `503` and `Retry-After: 5`.
+    A permit is held only while one read and its serialization run, never
+    during a retry delay or while waiting for a slow client, so neither can
+    block other connections.
 
 ## Production configuration
 
@@ -214,14 +220,18 @@ no limit may exceed the one that contains it, or the server does not start):
 | `WS_MAX_UPGRADES_PER_IP_PER_MINUTE` | 30 | 1–10000 |
 | `WS_TRUSTED_PROXY_HOPS` | 0 | 0–10 |
 
-Replay limits (integers; values above `WS_MAX_CONNECTIONS` are allowed and
-simply have no extra effect):
+Replay and read limits (integers; values above `WS_MAX_CONNECTIONS` are
+allowed and simply have no extra effect):
 
 | Variable | Default | Range |
 |---|---|---|
 | `WS_MAX_REPLAY_EVENTS` | 1000 | 1–100000 |
-| `WS_MAX_CONCURRENT_REPLAYS` | 16 | 1–1000 |
-| `WS_MAX_REPLAY_WAITERS` | 64 | 0–10000 |
+| `WS_MAX_CONCURRENT_DB_READS` | 8 | 1–1000 (keep it below `DATABASE_POOL_SIZE`) |
+| `WS_MAX_DB_READ_WAITERS` | 64 | 0–10000 |
+
+`WS_MAX_CONCURRENT_DB_READS` and `WS_MAX_DB_READ_WAITERS` replaced
+`WS_MAX_CONCURRENT_REPLAYS` and `WS_MAX_REPLAY_WAITERS` (Module 04.7 M3); the
+old names are no longer read.
 
 **Behind a proxy or load balancer**, set `WS_TRUSTED_PROXY_HOPS` to the
 number of proxies in front of the server that append the client address to
@@ -236,6 +246,75 @@ address is used. **Never set it when the server can also be reached
 directly**: a client connecting directly could then send any
 `X-Forwarded-For` and choose the address it is counted under. The
 `Forwarded` header is not used.
+
+## Database pools
+
+Each server process has two Prisma connection pools on `DATABASE_URL`, plus
+two dedicated connections on `DIRECT_DATABASE_URL`:
+
+| Pool | Used by | Size |
+|---|---|---|
+| main | HTTP routes, authentication, the feeds (snapshots, replays, live fetches) | `DATABASE_POOL_SIZE` (default **10**) |
+| simulator | every simulator operation: persisting balls, recovery, match creation and status | `SIMULATOR_DATABASE_POOL_SIZE` (default **3**) |
+| direct | the ball-notification listener and the simulator leadership lock | 2 connections |
+
+| Variable | Default | Range |
+|---|---|---|
+| `DATABASE_POOL_SIZE` | 10 | 1–100 |
+| `DATABASE_POOL_TIMEOUT_SECONDS` | 10 | 1–120: how long a query waits for a free connection before failing |
+| `SIMULATOR_DATABASE_POOL_SIZE` | 3 | 1–20 |
+
+- **URL precedence.** The settings are passed to Prisma as the
+  `connection_limit` and `pool_timeout` parameters of `DATABASE_URL`. A
+  `connection_limit` already in `DATABASE_URL` wins for the main pool only;
+  the simulator pool is always `SIMULATOR_DATABASE_POOL_SIZE`. A
+  `pool_timeout` in the URL applies to both. The startup log states each
+  pool's size and timeout and where they came from; database URLs, hosts and
+  credentials are never logged.
+- **Isolation.** Simulator writes never wait for realtime reads: a saturated
+  main pool cannot delay or fail them.
+- **Lazy connections.** A pool opens a connection only when a query needs
+  one, up to its size. An instance that never becomes simulator leader opens
+  no simulator connection.
+- **Realtime reads.** Snapshots and replay pages are admitted under
+  `WS_MAX_CONCURRENT_DB_READS` (default 8, see
+  [Heartbeats and limits](#heartbeats-and-limits)). Keep it below
+  `DATABASE_POOL_SIZE` to leave connections for authentication, HTTP
+  requests and the feeds' own fetches.
+- **Exhaustion.** A query that waits longer than `DATABASE_POOL_TIMEOUT_SECONDS`
+  for a connection, or a transaction that cannot start within its 5 s
+  limit, is pool exhaustion: subscribers are shed with `1013` instead of
+  retried, the feed's own fetch keeps retrying, and the simulator backs off
+  and reloads.
+- **Retries.** The retry delays of subscriber reads, feed fetches, listener
+  reconnects and the simulator are randomized between 0 and their backoff
+  cap (the leadership lock keeps its fixed 1 s reconnect delay), so instances and clients that failed together do not retry
+  together. Clients should do the same: after `1013`, `1011`, `1006` or an
+  HTTP `503`, wait a random delay (for example up to 1 s, doubling to at most
+  30 s, and at least `Retry-After` when present) before reconnecting.
+
+**Total connections.** With `N` instances, at most
+`N × (DATABASE_POOL_SIZE + SIMULATOR_DATABASE_POOL_SIZE)` connections through
+the pooler (`DATABASE_URL`), of which only the leader's simulator pool is
+normally open, and `N × 2` direct connections. With the defaults, 4 instances
+use at most 4 × (10 + 3) = 52 pooled and 8 direct connections. On Neon, the
+pooled endpoint accepts up to 10,000 client connections but runs at most
+about 90% of the compute's `max_connections` queries at once per user and
+database; direct connections count against `max_connections` itself.
+
+**Tuning.**
+1. Start from the defaults. Raise `DATABASE_POOL_SIZE` only if pool waits
+   (`1013` "server busy" without a matching database outage, HTTP 503 with
+   `Retry-After`) appear under normal load, and raise
+   `WS_MAX_CONCURRENT_DB_READS` with it, keeping a margin of at least 2.
+2. Keep `N × (DATABASE_POOL_SIZE + SIMULATOR_DATABASE_POOL_SIZE)` well below
+   the database's limit for concurrent queries, and `N × 2` below
+   `max_connections` with room for migrations and administration.
+3. `SIMULATOR_DATABASE_POOL_SIZE` rarely needs to change: the simulator
+   writes one ball at a time; 3 leaves room for its recovery and status
+   updates.
+4. Lowering `DATABASE_POOL_TIMEOUT_SECONDS` sheds overload sooner; raising it
+   makes requests wait longer instead.
 
 ## Multiple instances
 
