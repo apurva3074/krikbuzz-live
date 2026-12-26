@@ -354,6 +354,7 @@ describe("loadRecoverySnapshot: read-only enforcement", () => {
       match: prisma.match,
       matchState: prisma.matchState,
       ball: prisma.ball,
+      $queryRaw: (query, ...values) => prisma.$queryRaw(query, ...values),
       $transaction: (fn, options) =>
         prisma.$transaction(async (tx) => {
           const wrapped: SimulatorTransactionClient = {
@@ -526,32 +527,64 @@ describe("loadMatchSnapshot", () => {
     await expectRepositoryError(repo.loadMatchSnapshot(MATCH_ID), "INCONSISTENT_SNAPSHOT");
   });
 
-  it("reads one consistent snapshot while a delivery and a status change commit between its reads", async () => {
+  it("returns consistent snapshots, never going backwards, while deliveries and status changes commit concurrently", async () => {
     await seedHistory(10);
-    let committedDuringSnapshot = false;
-    // After the MatchState read, commit ball 11 and a status change on another connection.
-    const hooked = prisma.$extends({
+    let writing = true;
+    let persistedThrough = 10;
+    const writer = (async () => {
+      for (let seq = 11; seq <= 40; seq += 1) {
+        await repo.persistDelivery(persistArgs(seq));
+        persistedThrough = seq;
+        if (seq % 5 === 0) await repo.updateMatchStatus(MATCH_ID, seq % 10 === 0 ? "LIVE" : "UPCOMING");
+      }
+      writing = false;
+    })();
+    const reader = async () => {
+      const seen: number[] = [];
+      while (writing) {
+        const floor = persistedThrough; // committed before this read started
+        const snapshot = (await repo.loadMatchSnapshot(MATCH_ID))!; // throws INCONSISTENT_SNAPSHOT on a torn read
+        expect(snapshot.lastSeq).toBeGreaterThanOrEqual(floor);
+        expect(snapshot.state).toEqual(stateAfter(snapshot.lastSeq));
+        seen.push(snapshot.lastSeq);
+      }
+      return seen;
+    };
+    const [, ...readers] = await Promise.all([writer, reader(), reader(), reader()]);
+    for (const seen of readers) {
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen).toEqual([...seen].sort((a, b) => a - b)); // never backwards
+    }
+    expect(new Set(readers.flat()).size).toBeGreaterThan(1); // the reads really overlapped the writes
+    expect((await repo.loadMatchSnapshot(MATCH_ID))!).toMatchObject({ lastSeq: 40, state: stateAfter(40), match: { status: "LIVE" } });
+  });
+
+  it("reads the snapshot with exactly one raw statement, no model queries and no interactive transaction", async () => {
+    await seedHistory(10);
+    const operations: string[] = [];
+    let transactions = 0;
+    const observed = prisma.$extends({
       query: {
-        matchState: {
-          async findUnique({ args, query }) {
-            const result = await query(args);
-            if (!committedDuringSnapshot) {
-              committedDuringSnapshot = true;
-              await repo.persistDelivery(persistArgs(11));
-              await repo.updateMatchStatus(MATCH_ID, "LIVE");
-            }
-            return result;
-          },
+        async $allOperations({ operation, model, args, query }) {
+          operations.push(model ? `${model}.${operation}` : operation);
+          return query(args);
         },
       },
     });
-    const snapshot = await createSimulatorRepository(hooked).loadMatchSnapshot(MATCH_ID);
-
-    expect(committedDuringSnapshot).toBe(true);
-    expect((await stateRow()).lastSeq).toBe(11); // the writes really committed
-    // Without one snapshot, the later reads would see seq 11 / LIVE and disagree with lastSeq 10.
-    expect(snapshot).toMatchObject({ lastSeq: 10, state: stateAfter(10), match: { status: "UPCOMING" } });
-    expect((await repo.loadMatchSnapshot(MATCH_ID))!).toMatchObject({ lastSeq: 11, match: { status: "LIVE" } });
+    const db: SimulatorDatabase = {
+      match: observed.match,
+      matchState: observed.matchState,
+      ball: observed.ball,
+      $queryRaw: (query, ...values) => observed.$queryRaw(query, ...values),
+      $transaction: (fn, options) => {
+        transactions += 1;
+        return observed.$transaction(fn as never, options) as never;
+      },
+    };
+    const snapshot = await createSimulatorRepository(db).loadMatchSnapshot(MATCH_ID);
+    expect(snapshot).toMatchObject({ lastSeq: 10, state: stateAfter(10) });
+    expect(operations).toEqual(["$queryRaw"]);
+    expect(transactions).toBe(0);
   });
 
   it("builds a ready message from the loaded snapshot without internal fields", async () => {

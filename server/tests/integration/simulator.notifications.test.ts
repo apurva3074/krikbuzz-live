@@ -85,6 +85,7 @@ function interceptNotify(afterNotify: () => Promise<void>): SimulatorDatabase {
     match: prisma.match,
     matchState: prisma.matchState,
     ball: prisma.ball,
+    $queryRaw: (query, ...values) => prisma.$queryRaw(query, ...values),
     $transaction: (fn, options) =>
       prisma.$transaction(async (tx) => {
         const wrapped: SimulatorTransactionClient = {

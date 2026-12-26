@@ -64,6 +64,8 @@ export interface SimulatorDatabase {
   };
   matchState: Pick<SimulatorTransactionClient["matchState"], "findUnique">;
   ball: Pick<SimulatorTransactionClient["ball"], "findMany">;
+  /** Tagged-template raw SELECT outside a transaction (loadMatchSnapshot's single statement). */
+  $queryRaw<T = unknown>(query: TemplateStringsArray, ...values: unknown[]): Promise<T>;
   $transaction<R>(
     fn: (tx: SimulatorTransactionClient) => Promise<R>,
     options: { isolationLevel: Prisma.TransactionIsolationLevel; maxWait: number; timeout: number },
@@ -101,6 +103,15 @@ const PERSIST_TRANSACTION = {
   maxWait: 5_000,
   timeout: 15_000,
 } as const;
+
+/** loadMatchSnapshot's single row: MatchState columns (null without a state), the Match and the latest seq. */
+type Nullable<T> = { [K in keyof T]: T[K] | null };
+type SnapshotRow = Nullable<MatchState> & {
+  matchRowId: string | null;
+  matchName: string | null;
+  matchStatus: string | null;
+  latestSeq: number | null;
+};
 
 /** Limits for the full-history recovery read: generous, never unlimited. */
 const SNAPSHOT_TRANSACTION = {
@@ -333,9 +344,12 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
   }
 
   /**
-   * The match's current snapshot, read in one REPEATABLE READ, READ ONLY
-   * transaction (one database snapshot for every row), or null when the match
-   * has neither a MatchState nor any Ball.
+   * The match's current snapshot, read by ONE SQL statement (one database
+   * snapshot for every row it reads: PostgreSQL gives a single statement one
+   * consistent view, also under READ COMMITTED and through a transaction-mode
+   * pooler), or null when the match has neither a MatchState nor any Ball.
+   * One round trip and no interactive transaction, so it holds a pooled
+   * connection as briefly as possible.
    *
    * `lastSeq` is MatchState.lastSeq, and is checked against the latest stored
    * Ball in the same snapshot: a mismatch (a missing or extra ball) throws
@@ -347,21 +361,52 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
     if (typeof matchId !== "string" || matchId.length === 0) {
       throw new SimulatorRepositoryError("INVALID_QUERY", "Cannot load a snapshot: matchId must be a non-empty string");
     }
-    let records;
+    let rows: SnapshotRow[];
     try {
-      records = await db.$transaction(async (tx) => {
-        // Must precede every query of the transaction.
-        await tx.$executeRawUnsafe("SET TRANSACTION READ ONLY");
-        const state = await tx.matchState.findUnique({ where: { matchId } });
-        const match = await tx.match.findUnique({ where: { id: matchId }, select: { id: true, name: true, status: true } });
-        const latest = await tx.ball.findFirst({ where: { matchId }, orderBy: { seq: "desc" }, select: { seq: true } });
-        return { state, match, latest };
-      }, SNAPSHOT_TRANSACTION);
+      // Always exactly one row: the one-row FROM is LEFT JOINed to MatchState
+      // and Match, and the latest seq comes from the (matchId, seq) index.
+      rows = await db.$queryRaw<SnapshotRow[]>`
+        SELECT
+          s."matchId", s."loopNo", s."innings", s."runs", s."wickets", s."legalBalls",
+          s."strikerId", s."nonStrikerId", s."currentBowlerId", s."previousBowlerId",
+          s."dismissedBatterIds", s."target", s."isCompleted", s."lastSeq",
+          s."maxLegalBalls", s."maxWickets", s."updatedAt",
+          m."id" AS "matchRowId", m."name" AS "matchName", m."status"::text AS "matchStatus",
+          (SELECT max(b."seq") FROM "Ball" b WHERE b."matchId" = ${matchId}) AS "latestSeq"
+        FROM (SELECT 1) AS one
+        LEFT JOIN "MatchState" s ON s."matchId" = ${matchId}
+        LEFT JOIN "Match" m ON m."id" = ${matchId}`;
     } catch (error) {
       throw databaseError(`reading the snapshot of match ${matchId}`, error);
     }
-
-    const { state, match, latest } = records;
+    if (rows.length !== 1) {
+      throw new SimulatorRepositoryError("DATABASE_ERROR", `The snapshot query of match ${matchId} returned ${rows.length} rows`);
+    }
+    const row = rows[0]!;
+    const state: MatchState | null =
+      row.matchId === null
+        ? null
+        : {
+            matchId: row.matchId,
+            loopNo: row.loopNo!,
+            innings: row.innings!,
+            runs: row.runs!,
+            wickets: row.wickets!,
+            legalBalls: row.legalBalls!,
+            strikerId: row.strikerId!,
+            nonStrikerId: row.nonStrikerId!,
+            currentBowlerId: row.currentBowlerId,
+            previousBowlerId: row.previousBowlerId,
+            dismissedBatterIds: row.dismissedBatterIds!,
+            target: row.target,
+            isCompleted: row.isCompleted!,
+            lastSeq: row.lastSeq!,
+            maxLegalBalls: row.maxLegalBalls!,
+            maxWickets: row.maxWickets!,
+            updatedAt: row.updatedAt!,
+          };
+    const match = row.matchRowId === null ? null : { id: row.matchRowId, name: row.matchName!, status: row.matchStatus as MatchStatus };
+    const latest = row.latestSeq === null ? null : { seq: row.latestSeq };
     if (state === null) {
       if (latest === null) return null;
       throw new SimulatorRepositoryError("MATCH_STATE_NOT_FOUND", `Match ${matchId} has Ball rows but no MatchState`);

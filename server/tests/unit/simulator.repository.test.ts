@@ -65,6 +65,7 @@ function fakeDatabase(options: { stateLastSeq?: number | null; balls?: Ball[]; f
     },
     matchState: { findUnique: tx.matchState.findUnique },
     ball: { findMany: tx.ball.findMany },
+    $queryRaw: tx.$queryRaw,
     $transaction: async (fn) => fn(tx),
   };
   return { db, calls };
