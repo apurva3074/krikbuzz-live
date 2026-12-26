@@ -109,6 +109,15 @@ export const envSchema = z.object({
   // default) ignores the header. Set it only when the server is reachable
   // exclusively through those proxies.
   WS_TRUSTED_PROXY_HOPS: integerSetting(0, 10, 0),
+  // Replay limits, per instance (defaults match DEFAULT_FEED_LIMITS): a
+  // reconnect more than WS_MAX_REPLAY_EVENTS balls behind gets the snapshot
+  // instead of a replay; replay page reads run at most
+  // WS_MAX_CONCURRENT_REPLAYS at once, with at most WS_MAX_REPLAY_WAITERS
+  // waiting (more are closed with 1013). Values above WS_MAX_CONNECTIONS are
+  // allowed and simply unreachable, so existing configurations stay valid.
+  WS_MAX_REPLAY_EVENTS: integerSetting(1, 100_000, 1_000),
+  WS_MAX_CONCURRENT_REPLAYS: integerSetting(1, 1_000, 16),
+  WS_MAX_REPLAY_WAITERS: integerSetting(0, 10_000, 64),
 
   JWT_SECRET: z
     .string({ error: "is required" })

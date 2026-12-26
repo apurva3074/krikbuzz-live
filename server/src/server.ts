@@ -36,8 +36,16 @@ try {
   });
 
   // Per-match feeds on this instance: they read deliveries from PostgreSQL
-  // when notified and serve subscribers (the WebSocket gateway, later).
-  const feeds = createFeedManager({ store: repository });
+  // when notified and serve the WebSocket gateway's subscribers, with
+  // bounded replays (size, concurrency and waiting queue).
+  const feeds = createFeedManager({
+    store: repository,
+    limits: {
+      maxReplayEvents: env.WS_MAX_REPLAY_EVENTS,
+      maxConcurrentReplays: env.WS_MAX_CONCURRENT_REPLAYS,
+      maxReplayWaiters: env.WS_MAX_REPLAY_WAITERS,
+    },
+  });
   // Every instance listens for ball notifications on its own connection,
   // independently of leadership. Never throws and never blocks startup: it
   // retries in the background, and without a usable DIRECT_DATABASE_URL it

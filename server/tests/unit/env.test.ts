@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { EnvValidationError, parseEnv } from "../../src/config/env.schema.js";
+import { DEFAULT_FEED_LIMITS } from "../../src/modules/realtime/realtime.feed.js";
 import { DEFAULT_GATEWAY_LIMITS } from "../../src/modules/realtime/realtime.gateway.js";
 
 const SECRET = "x".repeat(32);
@@ -33,6 +34,9 @@ describe("parseEnv", () => {
       WS_MAX_UNAUTHENTICATED_PER_IP: 10,
       WS_MAX_UPGRADES_PER_IP_PER_MINUTE: 30,
       WS_TRUSTED_PROXY_HOPS: 0,
+      WS_MAX_REPLAY_EVENTS: 1000,
+      WS_MAX_CONCURRENT_REPLAYS: 16,
+      WS_MAX_REPLAY_WAITERS: 64,
     });
   });
 
@@ -205,5 +209,72 @@ describe("parseEnv: WebSocket limits", () => {
     expect(message).toContain("WS_MAX_CONNECTIONS");
     expect(message).not.toContain("987654321");
     expect(message).not.toContain("424242");
+  });
+});
+
+describe("parseEnv: WebSocket replay limits", () => {
+  it("defaults to the feed's own defaults", () => {
+    const env = parseEnv(valid);
+    expect({
+      maxReplayEvents: env.WS_MAX_REPLAY_EVENTS,
+      maxConcurrentReplays: env.WS_MAX_CONCURRENT_REPLAYS,
+      maxReplayWaiters: env.WS_MAX_REPLAY_WAITERS,
+    }).toEqual({
+      maxReplayEvents: DEFAULT_FEED_LIMITS.maxReplayEvents,
+      maxConcurrentReplays: DEFAULT_FEED_LIMITS.maxConcurrentReplays,
+      maxReplayWaiters: DEFAULT_FEED_LIMITS.maxReplayWaiters,
+    });
+  });
+
+  it("accepts explicit values, the bounds, and 0 waiters", () => {
+    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "250", WS_MAX_CONCURRENT_REPLAYS: "4", WS_MAX_REPLAY_WAITERS: "0" })).toMatchObject({
+      WS_MAX_REPLAY_EVENTS: 250,
+      WS_MAX_CONCURRENT_REPLAYS: 4,
+      WS_MAX_REPLAY_WAITERS: 0,
+    });
+    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "1", WS_MAX_CONCURRENT_REPLAYS: "1" }).WS_MAX_REPLAY_EVENTS).toBe(1);
+    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "100000", WS_MAX_CONCURRENT_REPLAYS: "1000", WS_MAX_REPLAY_WAITERS: "1000" }))
+      .toMatchObject({ WS_MAX_REPLAY_EVENTS: 100_000, WS_MAX_CONCURRENT_REPLAYS: 1_000 });
+  });
+
+  it("treats empty strings as unset", () => {
+    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "", WS_MAX_CONCURRENT_REPLAYS: "", WS_MAX_REPLAY_WAITERS: "" })).toMatchObject({
+      WS_MAX_REPLAY_EVENTS: 1000,
+      WS_MAX_CONCURRENT_REPLAYS: 16,
+      WS_MAX_REPLAY_WAITERS: 64,
+    });
+  });
+
+  it.each([
+    ["WS_MAX_REPLAY_EVENTS", "0"],
+    ["WS_MAX_REPLAY_EVENTS", "100001"],
+    ["WS_MAX_REPLAY_EVENTS", "12.5"],
+    ["WS_MAX_CONCURRENT_REPLAYS", "0"],
+    ["WS_MAX_CONCURRENT_REPLAYS", "1001"],
+    ["WS_MAX_REPLAY_WAITERS", "-1"],
+    ["WS_MAX_REPLAY_WAITERS", "10001"],
+    ["WS_MAX_REPLAY_WAITERS", "lots"],
+  ])("rejects %s=%s", (key, value) => {
+    const issues = issuesFor({ ...valid, [key]: value });
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toMatch(new RegExp(`^${key} must `));
+  });
+
+  it("keeps a small WS_MAX_CONNECTIONS valid with the default replay limits", () => {
+    // Replay limits above the connection limit are unreachable, not invalid.
+    expect(parseEnv({ ...valid, WS_MAX_CONNECTIONS: "10", WS_MAX_UNAUTHENTICATED: "10", WS_MAX_CONNECTIONS_PER_IP: "10", WS_MAX_UNAUTHENTICATED_PER_IP: "10", WS_MAX_CONNECTIONS_PER_USER: "5" }))
+      .toMatchObject({ WS_MAX_CONNECTIONS: 10, WS_MAX_CONCURRENT_REPLAYS: 16, WS_MAX_REPLAY_WAITERS: 64 });
+  });
+
+  it("never includes the received value in error messages", () => {
+    let message = "";
+    try {
+      parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "7777777", WS_MAX_REPLAY_WAITERS: "-31337" });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain("WS_MAX_REPLAY_EVENTS");
+    expect(message).not.toContain("7777777");
+    expect(message).not.toContain("31337");
   });
 });
