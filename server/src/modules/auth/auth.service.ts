@@ -1,6 +1,6 @@
 import { AppError } from "../../errors/AppError.js";
 import { unauthenticatedError } from "../../errors/unauthenticated.js";
-import { Prisma, UserRole } from "../../generated/prisma/client.js";
+import { Prisma } from "../../generated/prisma/client.js";
 import { signAccessToken } from "../../lib/jwt.js";
 import { hashPassword, verifyPassword } from "../../lib/password.js";
 import { prisma } from "../../lib/prisma.js";
@@ -50,7 +50,10 @@ function isUniqueConstraintViolation(error: unknown, field: string): boolean {
 /**
  * Registers a new FAN account.
  *
- * - The role is always UserRole.FAN; nothing from the request can change it.
+ * - The role is never written: the database default ('FAN', see the init
+ *   migration) assigns it. signupSchema strips any client-supplied `role`,
+ *   and the create data below has no role field, so nothing from the request
+ *   can change it.
  * - Duplicate detection relies on the database's unique index on `email`
  *   rather than a check-then-insert, so two concurrent signups for the same
  *   address cannot both succeed: the loser gets P2002 → 409 EMAIL_IN_USE.
@@ -65,7 +68,6 @@ export async function signup(input: SignupInput): Promise<AuthResponse> {
         name: input.name,
         email: input.email,
         passwordHash,
-        role: UserRole.FAN,
       },
       select: publicUserSelect,
     });

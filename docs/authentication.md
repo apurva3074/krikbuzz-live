@@ -22,8 +22,10 @@ Errors use `{ "error": { "code", "message", "details"? } }`:
 (login), `403 FORBIDDEN` (authenticated, wrong role), `409 EMAIL_IN_USE`,
 `400 VALIDATION_ERROR` / `INVALID_JSON`, `500 INTERNAL_ERROR`.
 
-New accounts are always `FAN`. There is **no HTTP endpoint** that grants
-`ADMIN`; use the CLI below.
+New accounts are always `FAN`: signup never writes the `role` column, so
+the database default (`'FAN'`, set in the init migration) assigns it, and a
+client-supplied `role` (or any unknown field) is stripped by validation.
+There is **no HTTP endpoint** that grants `ADMIN`; use the CLI below.
 
 ## Promoting a user to ADMIN
 
@@ -77,7 +79,10 @@ direct hostnames are different values — confirm the one shown.
 
 The email is trimmed and lower-cased like signup/login. Only the `role`
 column is written (Prisma also updates `updatedAt`), and only if the user is
-still `FAN` at that moment.
+still `FAN` at that moment. The CLI selects only `{ id, role }` from the
+user, for the lookup and for the update's result: it never reads or prints
+the password hash or any other account field (messages name the user by the
+`--email` given).
 
 ### Results and exit codes
 
