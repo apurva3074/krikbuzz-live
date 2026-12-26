@@ -63,7 +63,7 @@ that never resets across innings or loops. The client's **cursor** is the
 ### Reconnect (`since=S`)
 
 `since` is the `seq` of the last ball the client applied (`since=0`: from the
-first ball). No `ready` is sent.
+first ball). No `ready` is sent, unless the reconnect is too far behind (next section).
 
 1. `ball` events with `seq` in `(S, H]`, where `H` is the latest persisted ball
    when the reconnect started.
@@ -71,6 +71,21 @@ first ball). No `ready` is sent.
 3. Then live `ball` events from `H+1` on, with no gaps and no repeats.
 
 A `since` greater than the match's latest ball is closed with `4409`.
+
+### Reconnect too far behind (more than 1000 balls)
+
+When `H − S` is more than **1000** (`WS_MAX_REPLAY_EVENTS`), nothing is
+replayed. The connection continues exactly like a fresh one, starting from the
+current snapshot:
+
+1. `ready` with the snapshot at `H` (`lastSeq` = `H`) and an extra field:
+   `"resumeRejected": { "requestedSince": S, "reason": "replay_too_large" }`.
+2. Then live `ball` events from `H+1` on, with no gaps and no repeats.
+
+The balls in `(S, H]` are **not** sent: replace the client's match state with
+the snapshot (as on a fresh connection) and set the cursor to `lastSeq`.
+Exactly 1000 behind is still replayed. `resumeRejected` never appears on a
+fresh connection's `ready`.
 
 In both modes the next expected ball is always cursor + 1. After an
 abnormal close, reconnect with `since` = the last applied `seq`.
@@ -83,7 +98,7 @@ abnormal close, reconnect with `since` = the last applied `seq`.
 | `1006` | connection lost / terminated (e.g. missed heartbeat) | reconnect with `since` |
 | `1009` | message over 4096 bytes | fix the client |
 | `1011` | server-side failure (database unavailable, send failed, or match history that cannot be served) | reconnect with `since`, with backoff; after repeated `1011`s on resume, reconnect **without** `since` (see below) |
-| `1013` | too slow (transport buffer over 1 MB, or a send stalled) | reconnect with `since` |
+| `1013` | too slow (transport buffer over 1 MB, a send stalled, or more than 1000 balls behind while connected), or server busy (too many replays waiting) | reconnect with `since`, with backoff; far behind, the reconnect gets the snapshot (see above) |
 | `4400` | malformed, binary, unexpected or repeated message | fix the client |
 | `4401` | invalid or expired token, or the token expired while connected | get a new token, then reconnect |
 | `4403` | not a FAN | — |
@@ -159,6 +174,20 @@ ball, until the server or the data is fixed.
 - Incoming messages are limited to **4096 bytes**.
 - If a client stops reading and the server's send buffer for it exceeds
   **1 MB**, it is closed with `1013`; other clients are unaffected.
+- Replays, per instance:
+  - At most **1000** balls are replayed to a reconnect; further behind, it
+    gets the snapshot (see [Reconnect too far behind](#reconnect-too-far-behind-more-than-1000-balls)).
+  - A client that reads more slowly than the match is played falls behind
+    while connected. Once it is more than **1000** balls behind the server,
+    it is closed with `1013` instead of being served an ever-growing backlog
+    from the database; its reconnect then gets the snapshot.
+  - Replays read the database in pages of up to 500 balls. At most **16**
+    page reads run at once; up to **64** more wait, first come first served,
+    and a replay that needs a page read while the queue is full (on its
+    first page or a later one) is closed with `1013` ("server busy"); its
+    reconnect with `since` continues from the last ball it received. A slot is held only while a page is read, never while
+    waiting for a slow client, so slow clients cannot block other replays.
+    Fresh connections, snapshot fallbacks and empty replays need no slot.
 
 ## Production configuration
 
@@ -185,6 +214,15 @@ no limit may exceed the one that contains it, or the server does not start):
 | `WS_MAX_UPGRADES_PER_IP_PER_MINUTE` | 30 | 1–10000 |
 | `WS_TRUSTED_PROXY_HOPS` | 0 | 0–10 |
 
+Replay limits (integers; values above `WS_MAX_CONNECTIONS` are allowed and
+simply have no extra effect):
+
+| Variable | Default | Range |
+|---|---|---|
+| `WS_MAX_REPLAY_EVENTS` | 1000 | 1–100000 |
+| `WS_MAX_CONCURRENT_REPLAYS` | 16 | 1–1000 |
+| `WS_MAX_REPLAY_WAITERS` | 64 | 0–10000 |
+
 **Behind a proxy or load balancer**, set `WS_TRUSTED_PROXY_HOPS` to the
 number of proxies in front of the server that append the client address to
 `X-Forwarded-For` (usually `1`). With the default `0` the header is
@@ -205,7 +243,7 @@ Each server instance listens for ball notifications on its own connection
 and serves its own WebSocket clients from PostgreSQL. A client may reconnect
 to any instance with `since`.
 
-Connection limits are counted in memory by each instance, not shared: with
+Replay limits are per instance too. Connection limits are counted in memory by each instance, not shared: with
 `N` instances a user can hold up to `5 × N` connections and an address up
 to `20 × N`, with `30 × N` upgrade attempts per minute (less with sticky load
 balancing, which keeps a client on one instance). Size the limits per
