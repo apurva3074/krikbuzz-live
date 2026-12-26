@@ -24,7 +24,12 @@ Refused **before** the WebSocket upgrade, as plain HTTP:
 | `404` | any path other than `/ws` |
 | `400` | missing or invalid `matchId` / `since` |
 | `403` | `Origin` not in `WS_ALLOWED_ORIGINS` (when configured) |
-| `503` | live updates unavailable (no ball-notification listener, or it is reconnecting), the server is shutting down, or a connection limit is reached |
+| `429` | too many upgrade attempts from this client address (with `Retry-After`, in seconds), or too many connections from it (see [Heartbeats and limits](#heartbeats-and-limits)) |
+| `503` | live updates unavailable (no ball-notification listener, or it is reconnecting), the server is shutting down, or a server-wide connection limit is reached |
+
+Browsers do not expose the status of a refused upgrade to JavaScript: the
+`WebSocket` only reports an error and a `1006` close. Reconnect with backoff
+(starting at a few seconds) rather than immediately.
 
 ## Authentication
 
@@ -85,6 +90,7 @@ abnormal close, reconnect with `since` = the last applied `seq`.
 | `4404` | unknown match | — |
 | `4408` | no auth message within 5 s | reconnect and authenticate promptly |
 | `4409` | `since` ahead of the match history | reconnect without `since` |
+| `4429` | this user already has the maximum number of connections (default 5) on this server | do not reconnect at once: close other tabs or connections, or retry with backoff of at least 60 s |
 
 ### Server-side failures (`1011`)
 
@@ -125,9 +131,31 @@ ball, until the server or the data is fixed.
 
 - The server pings every **30 s**; a client that has not answered the previous
   ping is terminated. Browsers answer pings automatically.
-- Connection limits (gateway defaults, `GatewayLimits`): at most **1000**
-  connections in total and **100** not yet authenticated, per instance.
-  Excess upgrades get HTTP `503`.
+- Connection limits, per server instance (defaults; configurable, see
+  [Production configuration](#production-configuration)). Upgrades in
+  progress count as connections.
+
+  | Limit | Default | Over the limit |
+  |---|---|---|
+  | connections in total | 1000 | HTTP `503` |
+  | not yet authenticated, in total | 100 | HTTP `503` |
+  | upgrade attempts per client address per minute, refused ones included | 30 | HTTP `429` with `Retry-After` |
+  | connections per client address | 20 | HTTP `429` |
+  | not yet authenticated, per client address | 10 | HTTP `429` |
+  | authenticated connections per user | 5 | closed with `4429` after authentication |
+
+  A **client address** is an IPv4 address, or an IPv6 **/64** prefix (all
+  addresses in one /64 share the limits, so rotating addresses within it does
+  not help). Equivalent spellings of an IPv6 address are the same address,
+  and an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) counts as the IPv4
+  address. The rate limit refills continuously (30 per minute is one attempt
+  every 2 s, up to 30 at once).
+
+  A connection counts until it is fully gone: one being closed still counts
+  for up to 5 s (the close handshake), and a dead connection that is never
+  closed counts until the heartbeat detects it (up to about 60 s). A
+  connection that was refused after the upgrade (`4401`, `4403`, `4408`,
+  `4429`, …) keeps its address's *not yet authenticated* slot until then.
 - Incoming messages are limited to **4096 bytes**.
 - If a client stops reading and the server's send buffer for it exceeds
   **1 MB**, it is closed with `1013`; other clients are unaffected.
@@ -144,8 +172,41 @@ clients) are not restricted by it; authentication still applies.
 Live updates also need `DIRECT_DATABASE_URL` (a non-pooled connection; see
 `server/.env.example`). Without it, every upgrade is refused with `503`.
 
+Connection limits (defaults in the table above; each must be an integer, and
+no limit may exceed the one that contains it, or the server does not start):
+
+| Variable | Default | Range |
+|---|---|---|
+| `WS_MAX_CONNECTIONS` | 1000 | 1–100000 |
+| `WS_MAX_UNAUTHENTICATED` | 100 | 1–100000, at most `WS_MAX_CONNECTIONS` |
+| `WS_MAX_CONNECTIONS_PER_USER` | 5 | 1–1000, at most `WS_MAX_CONNECTIONS` |
+| `WS_MAX_CONNECTIONS_PER_IP` | 20 | 1–100000, at most `WS_MAX_CONNECTIONS` |
+| `WS_MAX_UNAUTHENTICATED_PER_IP` | 10 | 1–100000, at most `WS_MAX_CONNECTIONS_PER_IP` and `WS_MAX_UNAUTHENTICATED` |
+| `WS_MAX_UPGRADES_PER_IP_PER_MINUTE` | 30 | 1–10000 |
+| `WS_TRUSTED_PROXY_HOPS` | 0 | 0–10 |
+
+**Behind a proxy or load balancer**, set `WS_TRUSTED_PROXY_HOPS` to the
+number of proxies in front of the server that append the client address to
+`X-Forwarded-For` (usually `1`). With the default `0` the header is
+ignored, so every client is counted under the proxy's address and the
+per-address limits (20 connections, 30 attempts per minute) apply to **all
+clients together**; the server logs a warning once when it receives the
+header with `0`. With `H` hops, the client address is the `H`-th entry of
+`X-Forwarded-For` from the right (entries further left are written by the
+client and never used); if that entry is not an IP address, the proxy's own
+address is used. **Never set it when the server can also be reached
+directly**: a client connecting directly could then send any
+`X-Forwarded-For` and choose the address it is counted under. The
+`Forwarded` header is not used.
+
 ## Multiple instances
 
 Each server instance listens for ball notifications on its own connection
 and serves its own WebSocket clients from PostgreSQL. A client may reconnect
 to any instance with `since`.
+
+Connection limits are counted in memory by each instance, not shared: with
+`N` instances a user can hold up to `5 × N` connections and an address up
+to `20 × N`, with `30 × N` upgrade attempts per minute (less with sticky load
+balancing, which keeps a client on one instance). Size the limits per
+instance accordingly.
