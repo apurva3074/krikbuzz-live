@@ -75,6 +75,11 @@ export const envSchema = z.object({
   // value already present in DATABASE_URL takes precedence.
   DATABASE_POOL_SIZE: integerSetting(1, 100, 10),
   DATABASE_POOL_TIMEOUT_SECONDS: integerSetting(1, 120, 10),
+  // Dedicated pool for the simulator's persistence and recovery, so realtime
+  // reads can never starve its writes. Always exactly this size (a
+  // connection_limit in DATABASE_URL does not apply to it). Opened lazily:
+  // instances that never become leader open no connection.
+  SIMULATOR_DATABASE_POOL_SIZE: integerSetting(1, 20, 3),
 
   // Direct (non-pooled) PostgreSQL URL for the simulator's advisory-lock
   // leadership connection. Optional and deliberately not validated here: the

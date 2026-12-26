@@ -39,6 +39,7 @@ describe("parseEnv", () => {
       WS_MAX_REPLAY_WAITERS: 64,
       DATABASE_POOL_SIZE: 10,
       DATABASE_POOL_TIMEOUT_SECONDS: 10,
+      SIMULATOR_DATABASE_POOL_SIZE: 3,
     });
   });
 
@@ -311,5 +312,20 @@ describe("parseEnv: database pool", () => {
     expect(message).toContain("DATABASE_POOL_SIZE");
     expect(message).not.toContain("4242");
     expect(message).not.toContain("9876");
+  });
+});
+
+describe("parseEnv: simulator database pool", () => {
+  it("defaults to 3 connections and accepts 1-20", () => {
+    expect(parseEnv(valid).SIMULATOR_DATABASE_POOL_SIZE).toBe(3);
+    expect(parseEnv({ ...valid, SIMULATOR_DATABASE_POOL_SIZE: "1" }).SIMULATOR_DATABASE_POOL_SIZE).toBe(1);
+    expect(parseEnv({ ...valid, SIMULATOR_DATABASE_POOL_SIZE: "20" }).SIMULATOR_DATABASE_POOL_SIZE).toBe(20);
+    expect(parseEnv({ ...valid, SIMULATOR_DATABASE_POOL_SIZE: "" }).SIMULATOR_DATABASE_POOL_SIZE).toBe(3);
+  });
+
+  it.each(["0", "21", "1.5", "three"])("rejects SIMULATOR_DATABASE_POOL_SIZE=%s", (value) => {
+    const issues = issuesFor({ ...valid, SIMULATOR_DATABASE_POOL_SIZE: value });
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toMatch(/^SIMULATOR_DATABASE_POOL_SIZE must /);
   });
 });

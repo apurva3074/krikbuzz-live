@@ -2,7 +2,7 @@
 import { env } from "./config/env.js";
 import { createApp } from "./app.js";
 import { initPasswordHashing } from "./lib/password.js";
-import { databasePoolSummary, prisma } from "./lib/prisma.js";
+import { databasePoolSummary, disconnectDatabases, prisma, simulatorPrisma } from "./lib/prisma.js";
 import { createFeedManager } from "./modules/realtime/realtime.feed.js";
 import { attachRealtimeGateway } from "./modules/realtime/realtime.gateway.js";
 import { startBallNotificationListenerFromEnv } from "./modules/realtime/realtime.listener.js";
@@ -23,10 +23,13 @@ try {
   const server = await startServer({ initPasswordHashing, createApp, port: env.PORT });
 
   for (const line of databasePoolSummary) console.log(`[database] ${line}`);
-  const repository = createSimulatorRepository(prisma);
+  // The simulator persists and recovers on its own pool; realtime reads use
+  // the main pool, so they can never starve simulator writes.
+  const simulatorRepository = createSimulatorRepository(simulatorPrisma);
+  const realtimeRepository = createSimulatorRepository(prisma);
   // The demo match runs only while this process holds simulator leadership.
   const orchestrator = createSimulatorOrchestrator({
-    repository,
+    repository: simulatorRepository,
     random: Math.random,
   });
   // Never throws: without a usable DIRECT_DATABASE_URL it logs an error and
@@ -40,7 +43,7 @@ try {
   // when notified and serve the WebSocket gateway's subscribers, with
   // bounded replays (size, concurrency and waiting queue).
   const feeds = createFeedManager({
-    store: repository,
+    store: realtimeRepository,
     limits: {
       maxReplayEvents: env.WS_MAX_REPLAY_EVENTS,
       maxConcurrentReplays: env.WS_MAX_CONCURRENT_REPLAYS,
@@ -93,7 +96,7 @@ try {
     //    (unsubscribing it), so no socket keeps server.close() waiting.
     // 2. Stop listening and release leadership (each bounded: at most ~5 s);
     //    feeds stop after the listener, so no notification reaches a stopped feed.
-    // 3. Close the HTTP server and the database pool.
+    // 3. Close the HTTP server and both database pools.
     const stopRealtime = gateway
       .close()
       .catch(() => {})
@@ -102,7 +105,7 @@ try {
     void Promise.allSettled([stopRealtime, leadership?.stop()])
       .finally(() => {
         server.close(() => {
-          prisma.$disconnect().finally(() => process.exit(0));
+          void disconnectDatabases().finally(() => process.exit(0));
         });
       });
   };
@@ -111,6 +114,6 @@ try {
   process.on("SIGTERM", shutdown);
 } catch (error) {
   console.error(`[startup] Server failed to start: ${describeStartupError(error)}. Exiting.`);
-  await prisma.$disconnect().catch(() => {});
+  await disconnectDatabases();
   process.exitCode = 1;
 }
