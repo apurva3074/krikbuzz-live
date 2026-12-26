@@ -13,6 +13,7 @@ import type { Delivery } from "../../src/modules/scoring/scoring.types.js";
 import { DEMO_INNINGS_CONFIG } from "../../src/modules/simulator/simulator.config.js";
 import { SimulatorRepositoryError, SimulatorStateError } from "../../src/modules/simulator/simulator.errors.js";
 import type { MatchSnapshot } from "../../src/modules/simulator/simulator.repository.js";
+import { createPlayerDirectory } from "../../src/modules/teams/players.directory.js";
 import { simulateMatch } from "../support/simulated-match.js";
 
 const MATCH = simulateMatch({ matchId: "demo", seed: 5, deliveries: 1_300 });
@@ -1302,5 +1303,87 @@ describe("pool exhaustion and retry jitter (M3)", () => {
       expect(delay).toBeGreaterThanOrEqual(0);
       expect(delay).toBeLessThanOrEqual(500 * 2 ** i);
     });
+  });
+});
+
+describe("player names in ball events", () => {
+  /** A directory over a fake Player table, counting its queries. */
+  function namedDirectory(options: { fail?: boolean } = {}) {
+    const queries: string[][] = [];
+    const directory = createPlayerDirectory(
+      {
+        player: {
+          findMany: async ({ where }) => {
+            queries.push(where.id.in);
+            if (options.fail) throw new Error("database down");
+            return where.id.in.map((id) => ({ id, name: `Name of ${id}` }));
+          },
+        },
+      },
+      { log: () => {} },
+    );
+    return { directory, queries };
+  }
+
+  const named = (m: Record<string, unknown>) =>
+    m.strikerName === `Name of ${m.strikerId}` && m.nonStrikerName === `Name of ${m.nonStrikerId}` && m.bowlerName === `Name of ${m.bowlerId}`;
+
+  it("names striker, non-striker, bowler and the dismissed player in replayed AND live balls, with the same fields", async () => {
+    const { directory } = namedDirectory();
+    setUp({}, { players: directory });
+    store.commit(30);
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: 0, sink });
+    await flush();
+    await commitAndNotify(20);
+
+    const balls = sink.messages.filter((m) => m.type === "ball") as Record<string, unknown>[];
+    expect(balls.map((b) => b.seq)).toEqual(range(1, 50));
+    const replayed = balls.slice(0, 30);
+    const live = balls.slice(30);
+    expect(replayed.every(named)).toBe(true);
+    expect(live.every(named)).toBe(true);
+    expect(Object.keys(live[0]!).sort()).toEqual(Object.keys(replayed[0]!).sort());
+    for (const b of balls) {
+      expect(b.playerOutName).toBe(b.playerOutId === null ? null : `Name of ${b.playerOutId}`);
+    }
+    expect(balls.some((b) => b.playerOutId !== null)).toBe(true); // the range includes a wicket
+  });
+
+  it("makes at most one lookup per page, and none once the players are known", async () => {
+    const { directory, queries } = namedDirectory();
+    setUp({}, { players: directory });
+    store.commit(1_200); // three replay pages of 500
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: 0, sink });
+    await flush();
+    expect(sink.balls()).toEqual(range(1, 1_200));
+    expect(queries.length).toBeLessThanOrEqual(3);
+    const before = queries.length;
+    await commitAndNotify(5);
+    expect(queries.length).toBe(before); // the same 22 demo players: already cached
+  });
+
+  it("still delivers every ball, with null names, when names cannot be loaded", async () => {
+    const { directory } = namedDirectory({ fail: true });
+    setUp({}, { players: directory });
+    store.commit(10);
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: 0, sink });
+    await flush();
+    await commitAndNotify(3);
+    const balls = sink.messages.filter((m) => m.type === "ball") as Record<string, unknown>[];
+    expect(balls.map((b) => b.seq)).toEqual(range(1, 13));
+    expect(balls.every((b) => b.strikerName === null && b.bowlerName === null)).toBe(true);
+    expect(sink.closedWith).toBeNull();
+  });
+
+  it("uses no names (null) without a directory, as before", async () => {
+    store.commit(3);
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: 0, sink });
+    await flush();
+    const ball = sink.messages.find((m) => m.type === "ball") as Record<string, unknown>;
+    expect(ball).toMatchObject({ strikerName: null, nonStrikerName: null, bowlerName: null, playerOutName: null });
   });
 });

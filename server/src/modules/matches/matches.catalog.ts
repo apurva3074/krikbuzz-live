@@ -1,11 +1,22 @@
 /**
  * Read-only match listing for GET /api/matches (docs/api.md).
  *
- * One SQL statement for the whole list (Match LEFT JOIN MatchState), so the
- * list costs one round trip however many matches exist: no per-match query.
- * Only persisted columns are read; `runRate` is derived from them.
+ * One SQL statement for the whole list (Match LEFT JOIN MatchState and its
+ * two Teams), so the list costs one round trip however many matches exist:
+ * no per-match query. Only persisted columns are read; `runRate` and the
+ * batting side are derived from them.
  */
 import type { MatchStatus } from "../../generated/prisma/client.js";
+import { battingTeamNumber } from "../simulator/simulator.config.js";
+
+/** One side of a match, as persisted in Team. */
+export interface MatchTeamSummary {
+  id: string;
+  name: string;
+  shortName: string;
+  /** True for the side batting in the match's current innings. */
+  batting: boolean;
+}
 
 /** One entry of the list. Score fields are null for a match without a MatchState row. */
 export interface MatchSummary {
@@ -13,11 +24,13 @@ export interface MatchSummary {
   name: string;
   status: MatchStatus;
   /**
-   * Always empty: this schema persists no teams (no Team table, no team
-   * columns on Match). Kept so clients can rely on the field once teams
-   * are persisted; it is never filled with invented data.
+   * The match's persisted sides, team 1 first then team 2 (team 1 bats in
+   * odd innings, team 2 in even ones). A side the match has no Team for is
+   * left out: never invented.
    */
-  teams: never[];
+  teams: MatchTeamSummary[];
+  /** Id of the side batting in the current innings, or null (no MatchState, or that side has no team). */
+  battingTeamId: string | null;
   innings: number | null;
   runs: number | null;
   wickets: number | null;
@@ -45,6 +58,12 @@ interface MatchRow {
   id: string;
   name: string;
   status: string;
+  team1Id: string | null;
+  team1Name: string | null;
+  team1ShortName: string | null;
+  team2Id: string | null;
+  team2Name: string | null;
+  team2ShortName: string | null;
   innings: number | null;
   runs: number | null;
   wickets: number | null;
@@ -60,11 +79,23 @@ export function runRate(runs: number, legalBalls: number): number {
 
 export function toMatchSummary(row: MatchRow): MatchSummary {
   const hasState = row.lastSeq !== null;
+  const batting = hasState ? battingTeamNumber(row.innings!) : null;
+  const sides = [
+    { number: 1, id: row.team1Id, name: row.team1Name, shortName: row.team1ShortName },
+    { number: 2, id: row.team2Id, name: row.team2Name, shortName: row.team2ShortName },
+  ] as const;
+  const teams: MatchTeamSummary[] = [];
+  for (const side of sides) {
+    // A team id always has its Team row (foreign key); both checked for safety.
+    if (side.id === null || side.name === null || side.shortName === null) continue;
+    teams.push({ id: side.id, name: side.name, shortName: side.shortName, batting: side.number === batting });
+  }
   return {
     id: row.id,
     name: row.name,
     status: row.status as MatchStatus,
-    teams: [],
+    teams,
+    battingTeamId: teams.find((team) => team.batting)?.id ?? null,
     innings: hasState ? row.innings : null,
     runs: hasState ? row.runs : null,
     wickets: hasState ? row.wickets : null,
@@ -81,9 +112,13 @@ export function createMatchCatalog(db: MatchCatalogDatabase): MatchCatalog {
       const rows = await db.$queryRaw<MatchRow[]>`
         SELECT
           m."id", m."name", m."status"::text AS "status",
+          t1."id" AS "team1Id", t1."name" AS "team1Name", t1."shortName" AS "team1ShortName",
+          t2."id" AS "team2Id", t2."name" AS "team2Name", t2."shortName" AS "team2ShortName",
           s."innings", s."runs", s."wickets", s."legalBalls", s."lastSeq"
         FROM "Match" m
         LEFT JOIN "MatchState" s ON s."matchId" = m."id"
+        LEFT JOIN "Team" t1 ON t1."id" = m."team1Id"
+        LEFT JOIN "Team" t2 ON t2."id" = m."team2Id"
         ORDER BY m."createdAt" ASC, m."id" ASC`;
       return rows.map(toMatchSummary);
     },

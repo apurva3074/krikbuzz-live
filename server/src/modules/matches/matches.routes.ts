@@ -15,6 +15,10 @@
  * A failure after the response started (a later page cannot be read, or the
  * stored history has a gap) aborts the connection instead of ending the JSON
  * array: the client gets an incomplete body, never a silently shortened one.
+ *
+ * Ball events carry player names (strikerName, nonStrikerName, bowlerName,
+ * playerOutName) from `players`: one batched, cached lookup per page, never
+ * one query per ball.
  */
 import type { Request, RequestHandler, Response } from "express";
 import { Router } from "express";
@@ -29,6 +33,7 @@ import { SimulatorRepositoryError } from "../simulator/simulator.errors.js";
 import { INT4_MAX } from "../simulator/simulator.innings.js";
 import { SimulatorCommandError, type SimulatorCommands } from "../simulator/simulator.orchestrator.js";
 import { MAX_DELIVERY_PAGE_SIZE, type SimulatorRepository } from "../simulator/simulator.repository.js";
+import { NO_PLAYER_DIRECTORY, type PlayerDirectory } from "../teams/players.directory.js";
 import type { MatchCatalog } from "./matches.catalog.js";
 
 /** Same bound as the WebSocket's matchId (realtime.gateway.ts MAX_MATCH_ID_LENGTH). */
@@ -45,6 +50,8 @@ export interface MatchesRouterDeps {
   commands: SimulatorCommands | null;
   /** Ball history reads streaming at once per instance (default 4). */
   maxConcurrentHistoryReads?: number;
+  /** Player names for ball events (default: none, every name null). */
+  players?: PlayerDirectory;
 }
 
 const unavailable = (code: "SERVICE_UNAVAILABLE" | "SIMULATOR_UNAVAILABLE", message: string) =>
@@ -107,8 +114,8 @@ async function send(res: Response, chunk: string): Promise<void> {
 }
 
 /** A page as JSON array elements, each validated by toBallEvent (throws on a malformed ball). */
-function serializePage(page: readonly Delivery[], leadingComma: boolean): string {
-  return page.map((delivery, i) => (leadingComma || i > 0 ? "," : "") + JSON.stringify(toBallEvent(delivery))).join("");
+function serializePage(page: readonly Delivery[], leadingComma: boolean, players: PlayerDirectory): string {
+  return page.map((delivery, i) => (leadingComma || i > 0 ? "," : "") + JSON.stringify(toBallEvent(delivery, players))).join("");
 }
 
 class HistoryGapError extends Error {
@@ -121,6 +128,7 @@ class HistoryGapError extends Error {
 export function createMatchesRouter(deps: MatchesRouterDeps): Router {
   const router = Router();
   const maxHistoryReads = deps.maxConcurrentHistoryReads ?? DEFAULT_MAX_CONCURRENT_HISTORY_READS;
+  const players = deps.players ?? NO_PLAYER_DIRECTORY;
   if (!Number.isInteger(maxHistoryReads) || maxHistoryReads < 1) {
     throw new RangeError("maxConcurrentHistoryReads must be a positive integer");
   }
@@ -150,6 +158,7 @@ export function createMatchesRouter(deps: MatchesRouterDeps): Router {
       if (delivery.seq !== expected) throw new HistoryGapError(expected, delivery.seq);
       expected += 1;
     }
+    await players.ensure(page); // never throws: unknown names stay null
     return page;
   }
 
@@ -170,14 +179,14 @@ export function createMatchesRouter(deps: MatchesRouterDeps): Router {
       // The first page is read and serialized before anything is sent, so
       // its failure is an ordinary error response.
       let page = await readPage(matchId, since);
-      let chunk = serializePage(page, false);
+      let chunk = serializePage(page, false, players);
       let sentAny = page.length > 0;
       res.status(200).type("application/json");
       try {
         await send(res, `{"balls":[${chunk}`);
         while (page.length === MAX_DELIVERY_PAGE_SIZE) {
           page = await readPage(matchId, page.at(-1)!.seq);
-          chunk = serializePage(page, sentAny);
+          chunk = serializePage(page, sentAny, players);
           sentAny ||= page.length > 0;
           if (chunk.length > 0) await send(res, chunk);
         }
@@ -225,7 +234,8 @@ export function createMatchesRouter(deps: MatchesRouterDeps): Router {
       } as const;
       throw unavailable("SIMULATOR_UNAVAILABLE", messages[error.code]);
     }
-    res.status(200).json({ ball: toBallEvent(delivery) });
+    await players.ensure([delivery]);
+    res.status(200).json({ ball: toBallEvent(delivery, players) });
   });
 
   return router;

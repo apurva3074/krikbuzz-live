@@ -20,6 +20,9 @@
  *   closes with 1011) and closes the feed; the next subscriber starts afresh.
  * - Each ball is serialized once and offered to every subscriber without
  *   waiting for any of them.
+ * - Player names: before a page (live fetch or replay page) is serialized,
+ *   `players.ensure(page)` loads the names of its players in at most one
+ *   query (cached), so live and replayed balls carry the same name fields.
  *
  * Subscriber (one per connection; see realtime.messages.ts for the protocol):
  * - Fresh (since = null): buffer live events -> load a consistent snapshot ->
@@ -62,8 +65,9 @@ import type { Delivery } from "../scoring/scoring.types.js";
 import { SimulatorRepositoryError } from "../simulator/simulator.errors.js";
 import { INT4_MAX } from "../simulator/simulator.innings.js";
 import type { SimulatorRepository } from "../simulator/simulator.repository.js";
+import { NO_PLAYER_DIRECTORY, type PlayerDirectory } from "../teams/players.directory.js";
 import type { BallNotification, ConnectedEvent } from "./realtime.listener.js";
-import { toBallEvent, toReadyMessage, toResumedMessage } from "./realtime.messages.js";
+import { type PlayerNames, toBallEvent, toReadyMessage, toResumedMessage } from "./realtime.messages.js";
 
 export type FeedStore = Pick<SimulatorRepository, "loadDeliveriesAfter" | "loadMatchSnapshot">;
 
@@ -188,6 +192,8 @@ export interface FeedManagerOptions {
   logError?: (message: string) => void;
   /** Full jitter for retry delays (e.g. Math.random); without it delays are exactly the backoff cap. */
   retryRandom?: RetryRandom;
+  /** Player names for ball events (default: none, every name field null). */
+  players?: PlayerDirectory;
 }
 
 /** One serialized ball, shared by every subscriber of a feed. */
@@ -250,8 +256,8 @@ function classifyFetchFailure(error: unknown): FetchFailure {
   return "fatal";
 }
 
-function serialize(delivery: Delivery): FeedEvent {
-  return { seq: delivery.seq, data: JSON.stringify(toBallEvent(delivery)) };
+function serialize(delivery: Delivery, names: PlayerNames): FeedEvent {
+  return { seq: delivery.seq, data: JSON.stringify(toBallEvent(delivery, names)) };
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -360,6 +366,7 @@ class Subscriber implements Subscription {
     private readonly log: (message: string) => void,
     private readonly admission: ReadAdmission,
     private readonly retryRandom: RetryRandom | undefined,
+    private readonly players: PlayerDirectory,
   ) {}
 
   get lastQueuedSeq(): number | null {
@@ -523,6 +530,8 @@ class Subscriber implements Subscription {
       const loadPage = async (): Promise<{ events: FeedEvent[]; pageLength: number }> => {
         const page = await this.store.loadDeliveriesAfter(matchId, after, this.limits.pageSize);
         this.ensureOpen();
+        await this.players.ensure(page);
+        this.ensureOpen();
         if (page.length === 0 && boundary !== null) {
           throw new Error(`replay found no ball after seq ${after}, but the snapshot is at seq ${boundary}`);
         }
@@ -531,7 +540,7 @@ class Subscriber implements Subscription {
         for (const delivery of page) {
           if (boundary !== null && delivery.seq > boundary) break; // later balls arrive through the buffer
           if (delivery.seq !== expected) throw new SequenceGapError(expected, delivery.seq);
-          events.push(serialize(delivery));
+          events.push(serialize(delivery, this.players));
           expected += 1;
         }
         return { events, pageLength: page.length };
@@ -707,6 +716,7 @@ class MatchFeed {
     private readonly logError: (message: string) => void,
     private readonly onEmpty: (feed: MatchFeed) => void,
     private readonly retryRandom: RetryRandom | undefined,
+    private readonly players: PlayerDirectory,
   ) {}
 
   /** A notification: fetch unless the feed has already fetched that seq. */
@@ -809,12 +819,14 @@ class MatchFeed {
       const after = this.lastFetchedSeq!;
       const page = await this.store.loadDeliveriesAfter(this.matchId, after, this.limits.pageSize);
       if (this.closed) return;
+      await this.players.ensure(page);
+      if (this.closed) return;
       // Validate and serialize the whole page before offering anything.
       const events: FeedEvent[] = [];
       let expected = after + 1;
       for (const delivery of page) {
         if (delivery.seq !== expected) throw new SequenceGapError(expected, delivery.seq);
-        events.push(serialize(delivery));
+        events.push(serialize(delivery, this.players));
         expected += 1;
       }
       for (const event of events) {
@@ -828,6 +840,7 @@ class MatchFeed {
 
 export function createFeedManager(options: FeedManagerOptions): FeedManager {
   const limits: FeedLimits = { ...DEFAULT_FEED_LIMITS, ...options.limits };
+  const players = options.players ?? NO_PLAYER_DIRECTORY;
   if (!Number.isInteger(limits.pageSize) || limits.pageSize < 1 || limits.pageSize > MAX_FEED_PAGE_SIZE) {
     throw new RangeError(`pageSize must be an integer from 1 to ${MAX_FEED_PAGE_SIZE}`);
   }
@@ -862,10 +875,10 @@ export function createFeedManager(options: FeedManagerOptions): FeedManager {
       }
       let feed = feeds.get(matchId);
       if (feed === undefined) {
-        feed = new MatchFeed(matchId, options.store, limits, log, logError, onEmpty, options.retryRandom);
+        feed = new MatchFeed(matchId, options.store, limits, log, logError, onEmpty, options.retryRandom, players);
         feeds.set(matchId, feed);
       }
-      const subscriber = new Subscriber(feed, since, sink, limits, options.store, log, admission, options.retryRandom);
+      const subscriber = new Subscriber(feed, since, sink, limits, options.store, log, admission, options.retryRandom, players);
       feed.subscribers.add(subscriber);
       void subscriber.start(matchId);
       return subscriber;

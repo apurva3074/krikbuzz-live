@@ -70,6 +70,12 @@ export const MATCH_STATUSES = ["UPCOMING", "LIVE", "COMPLETED"] as const;
  * is legal balls before this delivery % 6 + 1 (a wide or no-ball shares
  * the number of the ball still to be bowled). `runsAfter`, `wicketsAfter`
  * and `legalBallsAfter` are the innings score after this delivery.
+ *
+ * Player names are additional, display-only fields next to the unchanged
+ * ids: `strikerName`, `nonStrikerName`, `bowlerName`, and `playerOutName`
+ * (the dismissed player, on a wicket). Always present; null when the id has
+ * no Player row, or names were temporarily unavailable. `playerOutName` is
+ * null whenever `playerOutId` is.
  */
 export const ballEventSchema = z
   .strictObject({
@@ -101,6 +107,11 @@ export const ballEventSchema = z
     playerOutId: playerId.nullable(),
     nextBatterId: playerId.nullable(),
 
+    strikerName: z.string().min(1).nullable(),
+    nonStrikerName: z.string().min(1).nullable(),
+    bowlerName: z.string().min(1).nullable(),
+    playerOutName: z.string().min(1).nullable(),
+
     runsAfter: count,
     wicketsAfter: count,
     legalBallsAfter: count,
@@ -116,12 +127,22 @@ export const ballEventSchema = z
     if (e.isWicket !== (e.wicketType !== null)) issue("isWicket must match wicketType");
     if ((e.playerOutId === null) !== (e.wicketType === null)) issue("playerOutId must be set exactly on a wicket");
     if (e.nextBatterId !== null && e.wicketType === null) issue("nextBatterId requires a wicket");
+    if (e.playerOutId === null && e.playerOutName !== null) issue("playerOutName requires playerOutId");
     if (e.extraType !== deriveExtraType(e)) issue("extraType does not match the extras");
     if (e.legalBallsAfter - (e.isLegal ? 1 : 0) < 0) issue("legalBallsAfter is too low for this delivery");
     else if (e.ballInOver !== expectedBallInOver(e)) issue("ballInOver does not match legalBallsAfter");
   });
 
 export type BallEvent = z.infer<typeof ballEventSchema>;
+
+/** Player names by id, for ball events. Pure lookup: never touches a database. */
+export interface PlayerNames {
+  /** The player's name, or null when it is unknown. */
+  nameOf(playerId: string): string | null;
+}
+
+/** No names at all: every name field is null. */
+export const NO_PLAYER_NAMES: PlayerNames = Object.freeze({ nameOf: () => null });
 
 /**
  * The first message of a fresh connection: the persisted match state after
@@ -177,10 +198,11 @@ export type ReadyMessage = z.infer<typeof readyMessageSchema>;
  * The `ball` event for a persisted delivery (as returned by
  * loadDeliveriesAfter / fromBallRecord). Nothing is scored here: the
  * summary columns are the same mapper values the Ball row was written with
- * and that fromBallRecord verified on read. Throws a ZodError if the result
- * is not a valid event.
+ * and that fromBallRecord verified on read. Names come from `names` (a
+ * synchronous lookup the caller filled beforehand, e.g. a PlayerDirectory
+ * after ensure()). Throws a ZodError if the result is not a valid event.
  */
-export function toBallEvent(delivery: Delivery): BallEvent {
+export function toBallEvent(delivery: Delivery, names: PlayerNames = NO_PLAYER_NAMES): BallEvent {
   const persisted = toBallCreateData(delivery);
   return ballEventSchema.parse({
     type: "ball",
@@ -207,6 +229,10 @@ export function toBallEvent(delivery: Delivery): BallEvent {
     wicketType: delivery.wicketType,
     playerOutId: delivery.playerOutId,
     nextBatterId: delivery.nextBatterId,
+    strikerName: names.nameOf(delivery.strikerId),
+    nonStrikerName: names.nameOf(delivery.nonStrikerId),
+    bowlerName: names.nameOf(delivery.bowlerId),
+    playerOutName: delivery.playerOutId === null ? null : names.nameOf(delivery.playerOutId),
     runsAfter: delivery.runsAfter,
     wicketsAfter: delivery.wicketsAfter,
     legalBallsAfter: delivery.legalBallsAfter,

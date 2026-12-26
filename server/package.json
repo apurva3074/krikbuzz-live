@@ -17,6 +17,8 @@
     "db:deploy:test": "tsx tests/support/deploy-test-db.ts",
     "admin:promote": "node dist/scripts/promote-admin.js",
     "admin:promote:dev": "tsx src/scripts/promote-admin.ts",
+    "db:seed:teams": "node dist/scripts/seed-teams.js",
+    "db:seed:teams:dev": "tsx src/scripts/seed-teams.ts",
     "loadtest:ws": "tsx loadtest/ws-load-test.ts"
   },
   "dependencies": {

@@ -6,13 +6,15 @@ import { notFound } from "./middleware/notFound.js";
 import { createMatchCatalog } from "./modules/matches/matches.catalog.js";
 import type { MatchesRouterDeps } from "./modules/matches/matches.routes.js";
 import { createSimulatorRepository } from "./modules/simulator/simulator.repository.js";
+import { createPlayerDirectory } from "./modules/teams/players.directory.js";
 import { createApiRouter } from "./routes/index.js";
 
 export interface AppDeps {
   /**
-   * What /api/matches uses. Defaults to the shared main-pool client and no
-   * simulator command (POST /api/matches/:id/simulate then answers 503);
-   * src/server.ts passes the process's simulator orchestrator.
+   * What /api/matches uses. Defaults to the shared main-pool client, a
+   * player directory on it, and no simulator command (POST
+   * /api/matches/:id/simulate then answers 503); src/server.ts passes the
+   * process's simulator orchestrator and its shared player directory.
    */
   matches?: Partial<MatchesRouterDeps>;
 }
@@ -32,6 +34,7 @@ export function createApp(deps: AppDeps = {}): Express {
     store: deps.matches?.store ?? createSimulatorRepository(prisma),
     commands: deps.matches?.commands ?? null,
     maxConcurrentHistoryReads: deps.matches?.maxConcurrentHistoryReads,
+    players: deps.matches?.players ?? createPlayerDirectory(prisma),
   };
   app.use("/api", createApiRouter({ matches }));
 

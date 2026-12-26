@@ -22,11 +22,14 @@ import { simulateMatch } from "../support/simulated-match.js";
 const MATCH = simulateMatch({ matchId: "demo", seed: 31, innings: 3 });
 
 const BALL_EVENT_KEYS = [
-  "ballInOver", "bowlerId", "byeRuns", "extraRuns", "extraType", "innings", "isLegal", "isWicket", "legByeRuns",
-  "legalBallsAfter", "loopNo", "matchId", "nextBatterId", "noBallPenalty", "nonStrikerId", "over", "playerOutId",
-  "runsAfter", "runsBat", "seq", "strikerId", "totalRuns", "type", "wicketType", "wicketsAfter", "wideCompletedRuns",
-  "widePenalty",
+  "ballInOver", "bowlerId", "bowlerName", "byeRuns", "extraRuns", "extraType", "innings", "isLegal", "isWicket", "legByeRuns",
+  "legalBallsAfter", "loopNo", "matchId", "nextBatterId", "noBallPenalty", "nonStrikerId", "nonStrikerName", "over", "playerOutId",
+  "playerOutName", "runsAfter", "runsBat", "seq", "strikerId", "strikerName", "totalRuns", "type", "wicketType", "wicketsAfter",
+  "wideCompletedRuns", "widePenalty",
 ];
+
+/** Names for the simulated match's player ids ("team1-p03" -> "Player team1-p03"). */
+const NAMES = { nameOf: (id: string) => `Player ${id}` };
 
 /** A stored Ball row for the delivery, as Prisma returns it. */
 function storedRow(d: Delivery): Ball {
@@ -63,7 +66,9 @@ describe("ball event", () => {
     for (const delivery of MATCH.deliveries) {
       const row = storedRow(delivery);
       const event = toBallEvent(fromBallRecord(row)); // as the broadcaster will: row -> Delivery -> event
-      const { type, ballInOver, extraRuns, totalRuns, extraType, isLegal, isWicket, ...deliveryFields } = event;
+      const { type, ballInOver, extraRuns, totalRuns, extraType, isLegal, isWicket, strikerName, nonStrikerName, bowlerName, playerOutName, ...deliveryFields } =
+        event;
+      expect([strikerName, nonStrikerName, bowlerName, playerOutName]).toEqual([null, null, null, null]); // no names given
       expect(type).toBe("ball");
       expect(deliveryFields).toEqual(delivery);
       expect({ ballInOver, extraRuns, totalRuns, extraType, isLegal, isWicket }).toEqual({
@@ -75,6 +80,38 @@ describe("ball event", () => {
         isWicket: row.isWicket,
       });
     }
+  });
+
+  it("adds striker, non-striker and bowler names next to the unchanged ids", () => {
+    const delivery = MATCH.deliveries[3]!;
+    const event = toBallEvent(delivery, NAMES);
+    expect(event).toMatchObject({
+      strikerId: delivery.strikerId,
+      strikerName: `Player ${delivery.strikerId}`,
+      nonStrikerId: delivery.nonStrikerId,
+      nonStrikerName: `Player ${delivery.nonStrikerId}`,
+      bowlerId: delivery.bowlerId,
+      bowlerName: `Player ${delivery.bowlerId}`,
+    });
+    expect(ballEventSchema.safeParse(event).success).toBe(true);
+  });
+
+  it("names the dismissed player on a wicket, and only on a wicket", () => {
+    const wicket = MATCH.deliveries.find((d) => d.wicketType !== null)!;
+    expect(toBallEvent(wicket, NAMES)).toMatchObject({ playerOutId: wicket.playerOutId, playerOutName: `Player ${wicket.playerOutId}` });
+    const noWicket = MATCH.deliveries.find((d) => d.wicketType === null)!;
+    expect(toBallEvent(noWicket, NAMES)).toMatchObject({ playerOutId: null, playerOutName: null });
+  });
+
+  it("keeps the name fields, as null, for unknown players", () => {
+    const event = toBallEvent(MATCH.deliveries.find((d) => d.wicketType !== null)!, { nameOf: () => null });
+    expect([event.strikerName, event.nonStrikerName, event.bowlerName, event.playerOutName]).toEqual([null, null, null, null]);
+    expect(ballEventSchema.safeParse(event).success).toBe(true);
+  });
+
+  it("rejects a dismissed-player name without a dismissed player", () => {
+    const event = toBallEvent(MATCH.deliveries.find((d) => d.wicketType === null)!);
+    expect(ballEventSchema.safeParse({ ...event, playerOutName: "Someone" }).success).toBe(false);
   });
 
   it("never exposes database ids, timestamps or the database spellings of fields", () => {
@@ -112,7 +149,7 @@ describe("ball event", () => {
   });
 
   it("keeps innings and loop positions and an increasing seq", () => {
-    const events = MATCH.deliveries.map(toBallEvent);
+    const events = MATCH.deliveries.map((d) => toBallEvent(d));
     expect(events.map((e) => e.seq)).toEqual(events.map((_, i) => i + 1));
     expect(new Set(events.map((e) => `${e.loopNo}.${e.innings}`))).toEqual(new Set(["1.1", "1.2", "2.1"]));
     expect(events.every((e) => e.ballInOver >= 1 && e.ballInOver <= 6 && e.over >= 0)).toBe(true);

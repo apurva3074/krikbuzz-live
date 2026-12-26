@@ -23,6 +23,7 @@ import {
 } from "../../src/modules/simulator/simulator.orchestrator.js";
 import { createSeededRandom } from "../../src/modules/simulator/simulator.random.js";
 import { MAX_DELIVERY_PAGE_SIZE } from "../../src/modules/simulator/simulator.repository.js";
+import { createPlayerDirectory } from "../../src/modules/teams/players.directory.js";
 import { MemorySimulatorStore } from "../support/memory-simulator-store.js";
 import { simulateMatch } from "../support/simulated-match.js";
 
@@ -33,7 +34,11 @@ const summary = (overrides: Partial<MatchSummary> = {}): MatchSummary => ({
   id: MATCH_ID,
   name: "Krikbuzz Live Demo Match",
   status: "LIVE",
-  teams: [],
+  teams: [
+    { id: "team1", name: "Coastal Comets", shortName: "COM", batting: true },
+    { id: "team2", name: "Highland Hawks", shortName: "HAW", batting: false },
+  ],
+  battingTeamId: "team1",
   innings: 1,
   runs: 42,
   wickets: 2,
@@ -144,22 +149,61 @@ describe("GET /api/matches", () => {
 });
 
 describe("match summaries", () => {
-  const row = { id: "m", name: "M", status: "LIVE", innings: 2, runs: 77, wickets: 3, legalBalls: 50, lastSeq: 120 };
+  const teams = {
+    team1Id: "team1",
+    team1Name: "Coastal Comets",
+    team1ShortName: "COM",
+    team2Id: "team2",
+    team2Name: "Highland Hawks",
+    team2ShortName: "HAW",
+  };
+  const noTeams = { team1Id: null, team1Name: null, team1ShortName: null, team2Id: null, team2Name: null, team2ShortName: null };
+  const state = { innings: 2, runs: 77, wickets: 3, legalBalls: 50, lastSeq: 120 };
+  const noState = { innings: null, runs: null, wickets: null, legalBalls: null, lastSeq: null };
+  const row = { id: "m", name: "M", status: "LIVE", ...teams, ...state };
 
   it("maps persisted columns and derives the run rate (runs per six legal balls, 2 decimals)", () => {
-    expect(toMatchSummary(row)).toEqual({ ...row, teams: [], runRate: 9.24 });
+    expect(toMatchSummary(row)).toEqual({
+      id: "m",
+      name: "M",
+      status: "LIVE",
+      teams: [
+        { id: "team1", name: "Coastal Comets", shortName: "COM", batting: false },
+        { id: "team2", name: "Highland Hawks", shortName: "HAW", batting: true },
+      ],
+      battingTeamId: "team2",
+      ...state,
+      runRate: 9.24,
+    });
     expect(runRate(0, 0)).toBe(0);
     expect(runRate(10, 6)).toBe(10);
     expect(runRate(7, 4)).toBe(10.5);
   });
 
-  it("reports null score fields (never invented ones) for a match without a MatchState", () => {
-    const summaryOf = toMatchSummary({ ...row, innings: null, runs: null, wickets: null, legalBalls: null, lastSeq: null });
-    expect(summaryOf).toEqual({ id: "m", name: "M", status: "LIVE", teams: [], innings: null, runs: null, wickets: null, legalBalls: null, runRate: null, lastSeq: null });
+  it.each([
+    [1, "team1"],
+    [2, "team2"],
+    [3, "team1"],
+  ])("in innings %i the batting side is %s (team 1 in odd innings, team 2 in even ones)", (innings, batting) => {
+    const summary = toMatchSummary({ ...row, innings });
+    expect(summary.battingTeamId).toBe(batting);
+    expect(summary.teams.filter((t) => t.batting).map((t) => t.id)).toEqual([batting]);
   });
 
-  it("always reports teams as an empty array: the schema persists no teams", () => {
-    expect(toMatchSummary(row).teams).toEqual([]);
+  it("reports null score fields and no batting side (never invented) for a match without a MatchState", () => {
+    const summaryOf = toMatchSummary({ ...row, ...noState });
+    expect(summaryOf).toMatchObject({ innings: null, runs: null, wickets: null, legalBalls: null, runRate: null, lastSeq: null, battingTeamId: null });
+    expect(summaryOf.teams.map((t) => [t.id, t.batting])).toEqual([
+      ["team1", false],
+      ["team2", false],
+    ]);
+  });
+
+  it("lists no teams for a match without them, and only the side that exists for a partial one", () => {
+    expect(toMatchSummary({ ...row, ...noTeams })).toMatchObject({ teams: [], battingTeamId: null });
+    const onlyTeam1 = toMatchSummary({ ...row, team2Id: null, team2Name: null, team2ShortName: null }); // innings 2: team 2 bats
+    expect(onlyTeam1.teams.map((t) => t.id)).toEqual(["team1"]);
+    expect(onlyTeam1.battingTeamId).toBeNull();
   });
 });
 
@@ -416,5 +460,63 @@ describe("POST /api/matches/:id/simulate", () => {
     for (const response of responses) {
       expect(memory.balls.find((b) => b.seq === response.body.ball.seq)).toBeDefined(); // the returned ball was persisted
     }
+  });
+});
+
+describe("player names in REST ball events", () => {
+  function directory(fail = false) {
+    const lookups: number[] = [];
+    const players = createPlayerDirectory(
+      {
+        player: {
+          findMany: async ({ where }) => {
+            lookups.push(where.id.in.length);
+            if (fail) throw new Error("down");
+            return where.id.in.map((id) => ({ id, name: `Name of ${id}` }));
+          },
+        },
+      },
+      { log: () => {} },
+    );
+    return { players, lookups };
+  }
+
+  it("names striker, non-striker, bowler and the dismissed player in the ball history, with one lookup per page at most", async () => {
+    const { players, lookups } = directory();
+    const res = await request(app({ players })).get(`/api/matches/${MATCH_ID}/balls`);
+    expect(res.status).toBe(200);
+    expect(res.body.balls).toHaveLength(2_500);
+    expect(lookups.length).toBeLessThanOrEqual(3); // three pages, and later pages only ask for new ids
+    for (const ball of res.body.balls) {
+      expect(ball.strikerName).toBe(`Name of ${ball.strikerId}`);
+      expect(ball.nonStrikerName).toBe(`Name of ${ball.nonStrikerId}`);
+      expect(ball.bowlerName).toBe(`Name of ${ball.bowlerId}`);
+      expect(ball.playerOutName).toBe(ball.playerOutId === null ? null : `Name of ${ball.playerOutId}`);
+    }
+    const wicket = res.body.balls.find((b: { playerOutId: string | null }) => b.playerOutId !== null);
+    expect(wicket.playerOutName).toBe(`Name of ${wicket.playerOutId}`);
+    expect(res.body.balls[0]).toEqual(toBallEvent(HISTORY[0]!, players));
+  });
+
+  it("still returns the whole history, with null names, when names cannot be loaded", async () => {
+    const { players } = directory(true);
+    const res = await request(app({ players })).get(`/api/matches/${MATCH_ID}/balls?since=2490`);
+    expect(res.status).toBe(200);
+    expect(res.body.balls.map((b: { seq: number }) => b.seq)).toEqual([2491, 2492, 2493, 2494, 2495, 2496, 2497, 2498, 2499, 2500]);
+    expect(res.body.balls.every((b: { strikerName: unknown }) => b.strikerName === null)).toBe(true);
+  });
+
+  it("names the players of the ball returned by POST /simulate", async () => {
+    const { players } = directory();
+    const delivery = HISTORY.find((d) => d.playerOutId !== null)!;
+    const res = await request(app({ players, commands: fakeCommands(delivery) }))
+      .post(`/api/matches/${MATCH_ID}/simulate`)
+      .set("Authorization", tokenFor("ADMIN"));
+    expect(res.status).toBe(200);
+    expect(res.body.ball).toMatchObject({
+      strikerName: `Name of ${delivery.strikerId}`,
+      bowlerName: `Name of ${delivery.bowlerId}`,
+      playerOutName: `Name of ${delivery.playerOutId}`,
+    });
   });
 });
