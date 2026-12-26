@@ -12,6 +12,9 @@ export type ErrorCode =
   | "UNAUTHENTICATED"
   | "FORBIDDEN"
   | "NOT_FOUND"
+  | "MATCH_NOT_SIMULATED"
+  | "SERVICE_UNAVAILABLE"
+  | "SIMULATOR_UNAVAILABLE"
   | "INTERNAL_ERROR";
 
 /** Shape of every error response body: `{ error: { code, message, details? } }`. */

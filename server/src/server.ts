@@ -19,20 +19,34 @@ function describeStartupError(error: unknown): string {
 }
 
 try {
-  // Initialises the login dummy hash BEFORE the server accepts requests.
-  const server = await startServer({ initPasswordHashing, createApp, port: env.PORT });
-
-  for (const line of databasePoolSummary) console.log(`[database] ${line}`);
   // The simulator persists and recovers on its own pool; realtime reads use
-  // the main pool, so they can never starve simulator writes.
+  // the main pool, so they can never starve simulator writes. Constructing
+  // these touches no database.
   const simulatorRepository = createSimulatorRepository(simulatorPrisma);
   const realtimeRepository = createSimulatorRepository(prisma);
   // The demo match runs only while this process holds simulator leadership.
+  // POST /api/matches/:id/simulate hands it manual deliveries (503 unless it is running here).
   const orchestrator = createSimulatorOrchestrator({
     repository: simulatorRepository,
     random: Math.random,
     retryRandom: Math.random,
   });
+
+  // Initialises the login dummy hash BEFORE the server accepts requests.
+  const server = await startServer({
+    initPasswordHashing,
+    createApp: () =>
+      createApp({
+        matches: {
+          store: realtimeRepository,
+          commands: orchestrator,
+          maxConcurrentHistoryReads: env.HTTP_MAX_CONCURRENT_BALL_HISTORY_READS,
+        },
+      }),
+    port: env.PORT,
+  });
+
+  for (const line of databasePoolSummary) console.log(`[database] ${line}`);
   // Never throws: without a usable DIRECT_DATABASE_URL it logs an error and
   // returns null, and the HTTP server keeps running.
   const leadership = startSimulatorLeadership({

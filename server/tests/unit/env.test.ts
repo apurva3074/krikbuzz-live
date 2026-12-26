@@ -37,6 +37,7 @@ describe("parseEnv", () => {
       WS_MAX_REPLAY_EVENTS: 1000,
       WS_MAX_CONCURRENT_DB_READS: 8,
       WS_MAX_DB_READ_WAITERS: 64,
+      HTTP_MAX_CONCURRENT_BALL_HISTORY_READS: 4,
       DATABASE_POOL_SIZE: 10,
       DATABASE_POOL_TIMEOUT_SECONDS: 10,
       SIMULATOR_DATABASE_POOL_SIZE: 3,
@@ -279,6 +280,15 @@ describe("parseEnv: WebSocket replay limits", () => {
     expect(message).toContain("WS_MAX_REPLAY_EVENTS");
     expect(message).not.toContain("7777777");
     expect(message).not.toContain("31337");
+  });
+});
+
+describe("parseEnv: HTTP ball history reads", () => {
+  it("bounds HTTP_MAX_CONCURRENT_BALL_HISTORY_READS to 1..100", () => {
+    expect(parseEnv({ ...valid, HTTP_MAX_CONCURRENT_BALL_HISTORY_READS: "12" }).HTTP_MAX_CONCURRENT_BALL_HISTORY_READS).toBe(12);
+    for (const value of ["0", "101", "2.5"]) {
+      expect(issuesFor({ ...valid, HTTP_MAX_CONCURRENT_BALL_HISTORY_READS: value })[0]).toMatch(/^HTTP_MAX_CONCURRENT_BALL_HISTORY_READS must /);
+    }
   });
 });
 

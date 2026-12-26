@@ -1,0 +1,158 @@
+import request from "supertest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { createApp } from "../../src/app.js";
+import { signAccessToken } from "../../src/lib/jwt.js";
+import { hashPassword } from "../../src/lib/password.js";
+import { toBallEvent } from "../../src/modules/realtime/realtime.messages.js";
+import { DEMO_MATCH_ID } from "../../src/modules/simulator/simulator.config.js";
+import { createSimulatorOrchestrator } from "../../src/modules/simulator/simulator.orchestrator.js";
+import { createSeededRandom } from "../../src/modules/simulator/simulator.random.js";
+import { createSimulatorRepository } from "../../src/modules/simulator/simulator.repository.js";
+import { prisma, resetDatabase } from "../support/db.js";
+import { seedHistory } from "../support/seed-history.js";
+import { simulateMatch } from "../support/simulated-match.js";
+
+/**
+ * The REST match contract on the dedicated TEST database (guarded): the real
+ * app, the real SQL, real users and JWTs, and a real orchestrator persisting
+ * through the real repository.
+ */
+vi.setConfig({ testTimeout: 60_000 });
+
+const repo = createSimulatorRepository(prisma);
+const range = (from: number, to: number) => Array.from({ length: Math.max(0, to - from + 1) }, (_, i) => from + i);
+
+async function tokenFor(role: "FAN" | "ADMIN"): Promise<string> {
+  const user = await prisma.user.create({
+    data: { name: role, email: `${role.toLowerCase()}-${Date.now()}@example.com`, passwordHash: await hashPassword("StrongPassword123") },
+  });
+  if (role === "ADMIN") await prisma.user.update({ where: { id: user.id }, data: { role: "ADMIN" } });
+  return `Bearer ${signAccessToken(user.id)}`;
+}
+
+beforeEach(async () => {
+  await resetDatabase();
+});
+
+afterAll(async () => {
+  await resetDatabase();
+  await prisma.$disconnect();
+});
+
+describe("GET /api/matches (PostgreSQL)", () => {
+  it("returns an empty list on an empty database", async () => {
+    const res = await request(createApp()).get("/api/matches");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ matches: [] });
+  });
+
+  it("returns each match with its persisted MatchState score", async () => {
+    const match = simulateMatch({ matchId: "list-it", seed: 4, deliveries: 30 });
+    await seedHistory(match, 30);
+    const state = match.before[30] ?? match.current;
+    const res = await request(createApp()).get("/api/matches");
+    expect(res.status).toBe(200);
+    expect(res.body.matches).toEqual([
+      {
+        id: "list-it",
+        name: "Replay IT",
+        status: "UPCOMING",
+        teams: [],
+        innings: state.innings,
+        runs: state.runs,
+        wickets: state.wickets,
+        legalBalls: state.legalBalls,
+        runRate: state.legalBalls === 0 ? 0 : Math.round(((state.runs * 6) / state.legalBalls) * 100) / 100,
+        lastSeq: 30,
+      },
+    ]);
+  });
+
+  it("reports null score fields for a match without a MatchState", async () => {
+    await prisma.match.create({ data: { id: "bare-it", name: "Bare" } });
+    const res = await request(createApp()).get("/api/matches");
+    expect(res.body.matches).toEqual([
+      { id: "bare-it", name: "Bare", status: "UPCOMING", teams: [], innings: null, runs: null, wickets: null, legalBalls: null, runRate: null, lastSeq: null },
+    ]);
+  });
+});
+
+describe("GET /api/matches/:id/balls (PostgreSQL)", () => {
+  const LONG = simulateMatch({ matchId: "balls-it", seed: 8, deliveries: 1_200 });
+
+  it("returns the complete history beyond one page, ascending, as ball events", async () => {
+    await seedHistory(LONG, 1_200);
+    const res = await request(createApp()).get("/api/matches/balls-it/balls");
+    expect(res.status).toBe(200);
+    expect(res.body.balls.map((b: { seq: number }) => b.seq)).toEqual(range(1, 1_200));
+    expect(res.body.balls[0]).toEqual(toBallEvent(LONG.deliveries[0]!));
+  });
+
+  it("returns only the balls after since", async () => {
+    await seedHistory(LONG, 50);
+    const res = await request(createApp()).get("/api/matches/balls-it/balls?since=45");
+    expect(res.body.balls.map((b: { seq: number }) => b.seq)).toEqual([46, 47, 48, 49, 50]);
+  });
+
+  it("returns an empty array for a match without balls", async () => {
+    await repo.createMatchWithState({ matchId: "empty-it", name: "Empty" });
+    expect((await request(createApp()).get("/api/matches/empty-it/balls")).body).toEqual({ balls: [] });
+  });
+
+  it("returns 404 for an unknown match and 400 for an invalid since", async () => {
+    expect((await request(createApp()).get("/api/matches/no-such-match/balls")).status).toBe(404);
+    await seedHistory(LONG, 5);
+    expect((await request(createApp()).get("/api/matches/balls-it/balls?since=-3")).status).toBe(400);
+  });
+});
+
+describe("POST /api/matches/:id/simulate (PostgreSQL)", () => {
+  it("returns 401 without a token and 403 for a FAN, writing nothing", async () => {
+    await repo.createMatchWithState({ matchId: DEMO_MATCH_ID, name: "Demo" });
+    const app = createApp();
+    expect((await request(app).post(`/api/matches/${DEMO_MATCH_ID}/simulate`)).status).toBe(401);
+    expect((await request(app).post(`/api/matches/${DEMO_MATCH_ID}/simulate`).set("Authorization", await tokenFor("FAN"))).status).toBe(403);
+    expect(await prisma.ball.count()).toBe(0);
+  });
+
+  it("returns 503 on an instance whose simulator is not running (not the leader)", async () => {
+    await repo.createMatchWithState({ matchId: DEMO_MATCH_ID, name: "Demo" });
+    const orchestrator = createSimulatorOrchestrator({ repository: repo, random: createSeededRandom(1), log: () => {} });
+    const res = await request(createApp({ matches: { commands: orchestrator } }))
+      .post(`/api/matches/${DEMO_MATCH_ID}/simulate`)
+      .set("Authorization", await tokenFor("ADMIN"));
+    expect(res.status).toBe(503);
+    expect(await prisma.ball.count()).toBe(0);
+  });
+
+  it("lets an ADMIN bowl the next ball through the running simulator: 200, persisted, notified like any ball", async () => {
+    const orchestrator = createSimulatorOrchestrator({
+      repository: repo,
+      random: createSeededRandom(5),
+      timing: { tickIntervalMs: 3_600_000 }, // no scheduled tick during the test
+      log: () => {},
+    });
+    const controller = new AbortController();
+    const running = orchestrator.run(controller.signal);
+    try {
+      await vi.waitFor(() => expect(orchestrator.status).toBe("running"), { timeout: 20_000 });
+      const app = createApp({ matches: { commands: orchestrator } });
+      const admin = await tokenFor("ADMIN");
+
+      const first = await request(app).post(`/api/matches/${DEMO_MATCH_ID}/simulate`).set("Authorization", admin);
+      const second = await request(app).post(`/api/matches/${DEMO_MATCH_ID}/simulate`).set("Authorization", admin);
+      expect(first.status).toBe(200);
+      expect(first.body.ball).toMatchObject({ type: "ball", matchId: DEMO_MATCH_ID, seq: 1 });
+      expect(second.body.ball.seq).toBe(2);
+
+      const stored = await repo.loadDeliveriesAfter(DEMO_MATCH_ID, 0, 10);
+      expect(stored.map((d) => toBallEvent(d))).toEqual([first.body.ball, second.body.ball]);
+      expect((await prisma.matchState.findUniqueOrThrow({ where: { matchId: DEMO_MATCH_ID } })).lastSeq).toBe(2);
+
+      expect((await request(app).post("/api/matches/no-such-match/simulate").set("Authorization", admin)).status).toBe(404);
+    } finally {
+      controller.abort();
+      await running;
+    }
+  });
+});

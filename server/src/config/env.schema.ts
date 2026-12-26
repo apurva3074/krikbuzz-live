@@ -130,6 +130,10 @@ export const envSchema = z.object({
   WS_MAX_CONCURRENT_DB_READS: integerSetting(1, 1_000, 8),
   WS_MAX_DB_READ_WAITERS: integerSetting(0, 10_000, 64),
 
+  // GET /api/matches/:id/balls streams whole histories page by page; at most
+  // this many run at once per instance (more get 503 with Retry-After).
+  HTTP_MAX_CONCURRENT_BALL_HISTORY_READS: integerSetting(1, 100, 4),
+
   JWT_SECRET: z
     .string({ error: "is required" })
     .min(32, { error: "must be at least 32 characters" }),
