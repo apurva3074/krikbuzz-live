@@ -13,6 +13,7 @@ import { type BallNotificationListener, startBallNotificationListener } from "..
 import { createSimulatorRepository } from "../../src/modules/simulator/simulator.repository.js";
 import { prisma, resetDatabase } from "../support/db.js";
 import { directTestUrl } from "../support/direct-test-url.js";
+import { seedHistory } from "../support/seed-history.js";
 import { simulateMatch } from "../support/simulated-match.js";
 
 /**
@@ -200,6 +201,31 @@ describe("WebSocket gateway with PostgreSQL", () => {
     const again = await connect(`?matchId=${MATCH_ID}`, fanToken);
     await waitUntil(() => again.received.length === 1, "ready after a slot was freed");
     expect(again.received[0]).toMatchObject({ type: "ready" });
+  });
+
+  it("over the replay limit sends the snapshot with resumeRejected, within it the full replay, then live balls", async () => {
+    const LONG_ID = "ws-replay-it";
+    const LONG = simulateMatch({ matchId: LONG_ID, seed: 29, deliveries: 1_005 });
+    await seedHistory(LONG, 1_001);
+
+    const tooFar = await connect(`?matchId=${LONG_ID}&since=0`, fanToken); // 1001 behind
+    await waitUntil(() => tooFar.received.length === 1, "ready");
+    expect(tooFar.received[0]).toMatchObject({
+      type: "ready",
+      matchId: LONG_ID,
+      lastSeq: 1_001,
+      resumeRejected: { requestedSince: 0, reason: "replay_too_large" },
+    });
+
+    const within = await connect(`?matchId=${LONG_ID}&since=1`, fanToken); // 1000 behind
+    await waitUntil(() => within.received.some((m) => m.type === "resumed"), "resumed", 60_000);
+    expect(balls(within)).toEqual(range(2, 1_001));
+    expect(within.received.at(-1)).toEqual({ type: "resumed", matchId: LONG_ID, requestedSince: 1, replayedThroughSeq: 1_001 });
+
+    await repo.persistDelivery({ matchId: LONG_ID, expectedLastSeq: 1_001, delivery: LONG.deliveries[1_001]!, nextState: LONG.before[1_002]! });
+    await waitUntil(() => balls(tooFar).length === 1 && balls(within).length === 1_001, "the live ball on both");
+    expect(balls(tooFar)).toEqual([1_002]);
+    expect(balls(within).at(-1)).toBe(1_002);
   });
 
   it("refuses upgrades with 503 while the listener is down", async () => {

@@ -1,10 +1,11 @@
 import pg from "pg";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createFeedManager, type FeedManager, type SubscriberSink } from "../../src/modules/realtime/realtime.feed.js";
+import { createFeedManager, type FeedLimits, type FeedManager, type FeedStore, type SubscriberSink } from "../../src/modules/realtime/realtime.feed.js";
 import { type BallNotificationListener, startBallNotificationListener } from "../../src/modules/realtime/realtime.listener.js";
 import { createSimulatorRepository } from "../../src/modules/simulator/simulator.repository.js";
 import { prisma, resetDatabase } from "../support/db.js";
 import { directTestUrl } from "../support/direct-test-url.js";
+import { seedHistory } from "../support/seed-history.js";
 import { simulateMatch } from "../support/simulated-match.js";
 
 /**
@@ -24,8 +25,9 @@ const cleanups: (() => Promise<void>)[] = [];
 async function startInstance(
   name: string,
   reconnectBaseDelayMs = 100,
+  options: { store?: FeedStore; limits?: Partial<FeedLimits> } = {},
 ): Promise<{ manager: FeedManager; listener: BallNotificationListener }> {
-  const manager = createFeedManager({ store: repo, log: () => {} });
+  const manager = createFeedManager({ store: options.store ?? repo, limits: options.limits, log: () => {} });
   const listener = startBallNotificationListener({
     connectionString: DIRECT_URL,
     name: `feed-${name}`,
@@ -169,5 +171,118 @@ describe("feeds with PostgreSQL notifications", () => {
     } finally {
       await admin.end();
     }
+  });
+});
+
+describe("replay limits with PostgreSQL (M2)", () => {
+  const REPLAY_ID = "replay-it";
+  const HISTORY = simulateMatch({ matchId: REPLAY_ID, seed: 23, deliveries: 1_010 });
+
+  /** Persists the next live ball of the seeded match through the real repository (with NOTIFY). */
+  async function persistReplayBall(seq: number): Promise<void> {
+    await repo.persistDelivery({ matchId: REPLAY_ID, expectedLastSeq: seq - 1, delivery: HISTORY.deliveries[seq - 1]!, nextState: HISTORY.before[seq]! });
+  }
+
+  /** The repository, counting replay reads (cursor below `below`) in flight at once. */
+  function countingStore(below: number) {
+    const counts = { active: 0, max: 0 };
+    const store: FeedStore = {
+      loadMatchSnapshot: (matchId) => repo.loadMatchSnapshot(matchId),
+      async loadDeliveriesAfter(matchId, after, limit) {
+        const replay = after < below;
+        if (replay) counts.max = Math.max(counts.max, ++counts.active);
+        try {
+          return await repo.loadDeliveriesAfter(matchId, after, limit);
+        } finally {
+          if (replay) counts.active -= 1;
+        }
+      },
+    };
+    return { store, counts };
+  }
+
+  it("replays exactly 1000 stored balls, then resumed", async () => {
+    await seedHistory(HISTORY, 1_000);
+    const { manager } = await startInstance("replay-1000");
+    const sink = new CollectingSink();
+    manager.subscribe({ matchId: REPLAY_ID, since: 0, sink });
+    await waitUntil(() => sink.messages.some((m) => m.type === "resumed"), "resumed");
+    expect(sink.balls()).toEqual(range(1, 1_000));
+    expect(sink.messages.at(-1)).toMatchObject({ type: "resumed", requestedSince: 0, replayedThroughSeq: 1_000 });
+    expect(sink.messages.some((m) => m.type === "ready")).toBe(false);
+  });
+
+  it("sends the snapshot with resumeRejected for 1001 behind, then live balls from H + 1", async () => {
+    await seedHistory(HISTORY, 1_001);
+    const { manager } = await startInstance("replay-1001");
+    const sink = new CollectingSink();
+    manager.subscribe({ matchId: REPLAY_ID, since: 0, sink });
+    await waitUntil(() => sink.messages.length === 1, "ready");
+    expect(sink.messages[0]).toMatchObject({
+      type: "ready",
+      matchId: REPLAY_ID,
+      lastSeq: 1_001,
+      resumeRejected: { requestedSince: 0, reason: "replay_too_large" },
+      state: { legalBalls: HISTORY.before[1_001]!.legalBalls, runs: HISTORY.before[1_001]!.runs },
+    });
+
+    for (const seq of [1_002, 1_003, 1_004]) await persistReplayBall(seq);
+    await waitUntil(() => sink.balls().length === 3, "three live balls");
+    expect(sink.balls()).toEqual([1_002, 1_003, 1_004]);
+    expect(sink.messages.filter((m) => m.type === "ready")).toHaveLength(1);
+  });
+
+  it("delivers balls committed while the fallback starts exactly once, after the snapshot", async () => {
+    await seedHistory(HISTORY, 1_001);
+    const { manager } = await startInstance("replay-overlap");
+    const sink = new CollectingSink();
+    manager.subscribe({ matchId: REPLAY_ID, since: 0, sink });
+    // Committed concurrently with the subscription start: some may be in the snapshot, some after it.
+    for (const seq of [1_002, 1_003, 1_004, 1_005]) await persistReplayBall(seq);
+    await waitUntil(() => sink.messages[0] !== undefined && (sink.messages[0].lastSeq as number) + sink.balls().length === 1_005, "every ball");
+    const ready = sink.messages[0]!;
+    expect(ready).toMatchObject({ type: "ready", resumeRejected: { requestedSince: 0 } });
+    expect(sink.balls()).toEqual(range((ready.lastSeq as number) + 1, 1_005));
+  });
+
+  it("runs concurrent replays at most maxConcurrentReplays at a time, all complete and in order", async () => {
+    await seedHistory(HISTORY, 600);
+    const { store, counts } = countingStore(600);
+    const { manager } = await startInstance("replay-concurrent", 100, { store, limits: { maxConcurrentReplays: 2 } });
+    const sinks = range(0, 9).map(() => new CollectingSink());
+    sinks.forEach((sink, i) => manager.subscribe({ matchId: REPLAY_ID, since: i * 10, sink })); // 2 pages each
+    await waitUntil(() => sinks.every((sink) => sink.messages.some((m) => m.type === "resumed")), "every replay", 60_000);
+    sinks.forEach((sink, i) => expect(sink.balls()).toEqual(range(i * 10 + 1, 600)));
+    expect(counts.max).toBeLessThanOrEqual(2);
+    expect(counts.max).toBeGreaterThan(0);
+    expect(manager.replayStats()).toEqual({ active: 0, waiting: 0 });
+  });
+
+  it("turns away a replay beyond the waiting queue as replay_busy and completes the others", async () => {
+    await seedHistory(HISTORY, 100);
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const store: FeedStore = {
+      loadMatchSnapshot: (matchId) => repo.loadMatchSnapshot(matchId),
+      // Replay reads wait for the gate, so the first holds the only slot.
+      loadDeliveriesAfter: async (matchId, after, limit) => {
+        if (after < 100) await gate;
+        return repo.loadDeliveriesAfter(matchId, after, limit);
+      },
+    };
+    const { manager } = await startInstance("replay-busy", 100, { store, limits: { maxConcurrentReplays: 1, maxReplayWaiters: 1 } });
+    const sinks = range(0, 2).map(() => new CollectingSink());
+    sinks.forEach((sink, i) => manager.subscribe({ matchId: REPLAY_ID, since: i, sink }));
+    await waitUntil(() => sinks.some((sink) => sink.closedWith === "replay_busy"), "a replay to be turned away");
+    expect(manager.replayStats()).toEqual({ active: 1, waiting: 1 });
+    const busy = sinks.filter((sink) => sink.closedWith === "replay_busy");
+    expect(busy).toHaveLength(1);
+    expect(busy[0]!.messages).toEqual([]);
+
+    open();
+    const served = sinks.filter((sink) => sink.closedWith === null);
+    await waitUntil(() => served.every((sink) => sink.messages.some((m) => m.type === "resumed")), "the other replays");
+    for (const sink of served) expect(sink.balls()).toEqual(range(sinks.indexOf(sink) + 1, 100));
+    expect(manager.replayStats()).toEqual({ active: 0, waiting: 0 });
   });
 });
