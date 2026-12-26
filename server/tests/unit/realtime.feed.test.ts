@@ -20,6 +20,8 @@ const MATCH = simulateMatch({ matchId: "demo", seed: 5, deliveries: 1_300 });
 class FakeStore implements FeedStore {
   visible = 0;
   readonly deliveryCalls: { after: number; limit: number }[] = [];
+  /** For each delivery read: committed balls after its cursor (how far behind it starts). */
+  readonly readBacklogs: number[] = [];
   snapshotCalls = 0;
   activeDeliveryCalls = 0;
   maxActiveDeliveryCalls = 0;
@@ -37,6 +39,7 @@ class FakeStore implements FeedStore {
 
   async loadDeliveriesAfter(matchId: string, after: number, limit: number): Promise<Delivery[]> {
     this.deliveryCalls.push({ after, limit });
+    this.readBacklogs.push(this.visible - after);
     this.activeDeliveryCalls += 1;
     this.maxActiveDeliveryCalls = Math.max(this.maxActiveDeliveryCalls, this.activeDeliveryCalls);
     try {
@@ -794,5 +797,158 @@ describe("feed fetch failures (H2)", () => {
     expect(sink.closedWith).toBe("shutdown");
     expect(logs.some((l) => FATAL_LOG.test(l))).toBe(false);
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("replay size limit and snapshot fallback (M2)", () => {
+  const readyOf = (sink: FakeSink) => sink.messages.find((m) => m.type === "ready");
+
+  it("replays exactly maxReplayEvents (1000) balls", async () => {
+    setUp({ maxQueuedMessages: 5_000 });
+    store.commit(1_000);
+    const sink = new FakeSink();
+    const sub = manager.subscribe({ matchId: "demo", since: 0, sink });
+    await flush();
+    expect(sink.balls()).toEqual(range(1, 1_000));
+    expect(sink.messages.at(-1)).toEqual({ type: "resumed", matchId: "demo", requestedSince: 0, replayedThroughSeq: 1_000 });
+    expect(readyOf(sink)).toBeUndefined();
+    expect(store.deliveryCalls.slice(0, 2)).toEqual([{ after: 0, limit: 500 }, { after: 500, limit: 500 }]);
+    expect(sub.state).toBe("live");
+  });
+
+  it("sends the snapshot with resumeRejected instead of replaying 1001 balls, reading no history", async () => {
+    store.commit(1_001);
+    const sink = new FakeSink();
+    const sub = manager.subscribe({ matchId: "demo", since: 0, sink });
+    await flush();
+    expect(sink.types()).toEqual(["ready"]);
+    expect(readyOf(sink)).toMatchObject({ lastSeq: 1_001, resumeRejected: { requestedSince: 0, reason: "replay_too_large" } });
+    expect(store.deliveryCalls.every((call) => call.after >= 1_001)).toBe(true);
+    expect(sub.state).toBe("live");
+    expect(sub.lastSentSeq).toBe(1_001);
+
+    await commitAndNotify(2);
+    expect(sink.balls()).toEqual([1_002, 1_003]);
+  });
+
+  it.each([
+    ["5 (1001 behind)", 5, "fallback"],
+    ["6 (1000 behind)", 6, "replay"],
+  ] as const)("with H = 1006, since = %s gets a %s", async (_label, since, outcome) => {
+    setUp({ maxQueuedMessages: 5_000 });
+    store.commit(1_006);
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since, sink });
+    await flush();
+    if (outcome === "fallback") {
+      expect(sink.messages).toHaveLength(1);
+      expect(readyOf(sink)).toMatchObject({ lastSeq: 1_006, resumeRejected: { requestedSince: since } });
+    } else {
+      expect(sink.balls()).toEqual(range(7, 1_006));
+      expect(sink.messages.at(-1)).toMatchObject({ type: "resumed", requestedSince: 6, replayedThroughSeq: 1_006 });
+    }
+  });
+
+  it("delivers live balls committed during the fallback after the snapshot, without gaps or duplicates", async () => {
+    store.commit(1_100);
+    manager.subscribe({ matchId: "demo", since: null, sink: new FakeSink() }); // keeps the feed positioned
+    await flush();
+
+    store.afterSnapshot = () => {
+      store.afterSnapshot = null;
+      // Committed right after the snapshot was read (H = 1100): fetched by the feed and buffered.
+      store.commit(5);
+      manager.onNotification({ matchId: "demo", seq: store.visible });
+    };
+    const before = store.deliveryCalls.length;
+    const sink = new FakeSink();
+    const sub = manager.subscribe({ matchId: "demo", since: 50, sink });
+    await flush();
+    await commitAndNotify(3);
+
+    expect(sink.messages[0]).toMatchObject({ type: "ready", lastSeq: 1_100, resumeRejected: { requestedSince: 50 } });
+    expect(sink.balls()).toEqual(range(1_101, 1_108));
+    expect(sink.types().filter((t) => t === "ready")).toHaveLength(1);
+    expect(store.deliveryCalls.slice(before).every((call) => call.after >= 1_100)).toBe(true); // no history read
+    expect(sub.state).toBe("live");
+  });
+
+  it.each([
+    [9, "fallback"],
+    [10, "replay"],
+  ] as const)("honours a configured limit (10): since = %i of 20 gets a %s", async (since, outcome) => {
+    setUp({ maxReplayEvents: 10 });
+    store.commit(20);
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since, sink });
+    await flush();
+    if (outcome === "fallback") expect(sink.types()).toEqual(["ready"]);
+    else expect(sink.balls()).toEqual(range(11, 20));
+  });
+
+  it("still closes a cursor ahead of the history with invalid_cursor", async () => {
+    store.commit(1_200);
+    const sub = manager.subscribe({ matchId: "demo", since: 1_201, sink: new FakeSink() });
+    await expect(sub.closed).resolves.toBe("invalid_cursor");
+  });
+
+  it.each([0, -1, 1.5])("rejects maxReplayEvents = %s", (value) => {
+    expect(() => createFeedManager({ store: new FakeStore(), limits: { maxReplayEvents: value } })).toThrow(RangeError);
+  });
+});
+
+describe("overflow recovery cannot bypass the replay limit (M2)", () => {
+  const LIMITS = { maxReplayEvents: 50, maxQueuedMessages: 4, maxBufferedEvents: 5 };
+
+  it("closes a subscriber that falls more than maxReplayEvents behind, instead of replaying without end", async () => {
+    setUp(LIMITS);
+    manager.subscribe({ matchId: "demo", since: null, sink: new FakeSink() }); // keeps the feed fetching
+    const slow = new FakeSink({ delayMs: 100 }); // 10 balls/s while the match produces 50/s
+    const sub = manager.subscribe({ matchId: "demo", since: null, sink: slow });
+    await flush();
+
+    for (let i = 0; i < 400 && slow.closedWith === null; i += 1) {
+      await commitAndNotify(1);
+      await vi.advanceTimersByTimeAsync(20);
+    }
+    expect(slow.closedWith).toBe("slow_consumer");
+    await expect(sub.closed).resolves.toBe("slow_consumer");
+    expect(slow.balls()).toEqual(range(1, slow.balls().length)); // in order, nothing skipped
+    // No read ever started further behind than the limit (plus the balls the feed had not fetched yet).
+    expect(Math.max(...store.readBacklogs)).toBeLessThanOrEqual(LIMITS.maxReplayEvents + 2);
+    expect(logs.some((line) => line.includes("balls behind the feed; closing it as a slow consumer"))).toBe(true);
+
+    // Its reconnect is too far behind to replay, so it gets the snapshot.
+    const reconnect = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: slow.balls().at(-1) ?? 0, sink: reconnect });
+    await flush();
+    expect(reconnect.messages[0]).toMatchObject({ type: "ready", lastSeq: store.visible, resumeRejected: { reason: "replay_too_large" } });
+  });
+
+  it("still recovers a consumer whose backlog stays within the limit, losing nothing", async () => {
+    setUp(LIMITS);
+    manager.subscribe({ matchId: "demo", since: null, sink: new FakeSink() });
+    const slow = new FakeSink({ delayMs: 100 });
+    const sub = manager.subscribe({ matchId: "demo", since: null, sink: slow });
+    await flush();
+
+    await commitAndNotify(40); // overflows its queue and buffer: recovered from PostgreSQL
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(slow.closedWith).toBeNull();
+    expect(slow.balls()).toEqual(range(1, 40));
+    expect(sub.state).toBe("live");
+    await commitAndNotify(1);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(slow.balls().at(-1)).toBe(41);
+  });
+
+  it("does not limit a reconnect's own replay, which the start check already bounds", async () => {
+    setUp({ ...LIMITS, maxQueuedMessages: 256 });
+    store.commit(50);
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: 0, sink });
+    await flush();
+    expect(sink.balls()).toEqual(range(1, 50));
+    expect(sink.closedWith).toBeNull();
   });
 });

@@ -27,6 +27,9 @@
  * - Reconnect (since = S): buffer live events -> capture H =
  *   snapshot.lastSeq -> replay (S, H] from PostgreSQL -> send
  *   `resumed(S, H)` -> sync -> live.
+ * - Reconnect too far behind (H - S > maxReplayEvents): no replay; send
+ *   `ready` with the snapshot at H and `resumeRejected`, then continue as a
+ *   fresh connection (sync -> live).
  * - Sync: drain the buffer in seq order, dropping seq <= cursor; a gap, or a
  *   buffer that overflowed and was discarded, is filled from PostgreSQL
  *   before continuing. Only when the buffer is empty does the subscriber go
@@ -35,6 +38,10 @@
  * - Live: seq <= cursor is dropped as a duplicate; cursor + 1 is queued; a
  *   gap, or a full send queue, switches back to sync (recovery from the
  *   database, so nothing is lost).
+ * - Recovery never serves a backlog larger than maxReplayEvents: a
+ *   subscriber that falls further behind the feed is closed as a slow
+ *   consumer (its reconnect then gets the snapshot fallback), so a slow
+ *   reader cannot turn recovery into an unlimited replay.
  * - Messages go to the sink one at a time through a bounded queue. A send
  *   that does not complete within `sendTimeoutMs` closes the subscriber as a
  *   slow consumer; others are never affected.
@@ -100,6 +107,12 @@ export interface FeedLimits {
   retryMaxDelayMs: number;
   /** Database attempts per subscriber operation before closing it as unavailable. */
   maxSyncAttempts: number;
+  /**
+   * Most balls served to one subscriber from PostgreSQL: a reconnect further
+   * behind gets the snapshot instead of a replay, and a subscriber whose
+   * recovery backlog exceeds it is closed as a slow consumer.
+   */
+  maxReplayEvents: number;
 }
 
 export const MAX_FEED_PAGE_SIZE = 500;
@@ -112,6 +125,7 @@ export const DEFAULT_FEED_LIMITS: Readonly<FeedLimits> = Object.freeze({
   retryBaseDelayMs: 500,
   retryMaxDelayMs: 10_000,
   maxSyncAttempts: 5,
+  maxReplayEvents: 1_000,
 });
 
 export interface FeedStats {
@@ -298,13 +312,18 @@ class Subscriber implements Subscription {
       this.ensureOpen();
       if (snapshot === null) return this.end("match_not_found");
 
-      if (this.since === null) {
+      const boundary = snapshot.lastSeq; // H
+      if (this.since !== null && this.since > boundary) return this.end("invalid_cursor");
+      const replayTooLarge = this.since !== null && boundary - this.since > this.limits.maxReplayEvents;
+      if (this.since === null || replayTooLarge) {
+        // A fresh connection, or a reconnect too far behind to replay: the
+        // snapshot at H replaces the balls before it (none of them is read).
+        const rejection = replayTooLarge ? ({ requestedSince: this.since!, reason: "replay_too_large" } as const) : undefined;
+        if (rejection) this.log(`subscriber of ${matchId}: replay of ${boundary - rejection.requestedSince} balls refused; sending the snapshot`);
         await this.waitForRoom();
-        this.push({ data: JSON.stringify(toReadyMessage(snapshot)), cursorAfter: snapshot.lastSeq });
-        this.cursor = snapshot.lastSeq;
+        this.push({ data: JSON.stringify(toReadyMessage(snapshot, rejection)), cursorAfter: boundary });
+        this.cursor = boundary;
       } else {
-        const boundary = snapshot.lastSeq; // H
-        if (this.since > boundary) return this.end("invalid_cursor");
         this.cursor = this.since;
         await this.fillFromDatabase(matchId, boundary);
         await this.waitForRoom();
@@ -394,6 +413,7 @@ class Subscriber implements Subscription {
     for (;;) {
       this.ensureOpen();
       if (boundary !== null && this.cursor! >= boundary) return;
+      if (boundary === null) this.ensureBacklogWithinLimit();
       const after = this.cursor!;
       const page = await this.withRetries("load deliveries", () =>
         this.store.loadDeliveriesAfter(matchId, after, this.limits.pageSize),
@@ -430,6 +450,20 @@ class Subscriber implements Subscription {
 
   private ensureOpen(): void {
     if (this.state === "closed") throw new SubscriberClosed();
+  }
+
+  /**
+   * Recovery serves at most maxReplayEvents balls behind the feed: a
+   * subscriber further behind is reading slower than the match is played, and
+   * is closed as a slow consumer rather than replayed from PostgreSQL without
+   * end. Checked before every recovery page.
+   */
+  private ensureBacklogWithinLimit(): void {
+    const head = this.feed.lastFetchedSeq;
+    if (head === null || head - this.cursor! <= this.limits.maxReplayEvents) return;
+    this.log(`subscriber of ${this.feed.matchId}: ${head - this.cursor!} balls behind the feed; closing it as a slow consumer`);
+    this.end("slow_consumer");
+    throw new SubscriberClosed();
   }
 
   private fail(error: unknown): void {
@@ -653,6 +687,9 @@ export function createFeedManager(options: FeedManagerOptions): FeedManager {
   const limits: FeedLimits = { ...DEFAULT_FEED_LIMITS, ...options.limits };
   if (!Number.isInteger(limits.pageSize) || limits.pageSize < 1 || limits.pageSize > MAX_FEED_PAGE_SIZE) {
     throw new RangeError(`pageSize must be an integer from 1 to ${MAX_FEED_PAGE_SIZE}`);
+  }
+  if (!Number.isInteger(limits.maxReplayEvents) || limits.maxReplayEvents < 1 || limits.maxReplayEvents > INT4_MAX) {
+    throw new RangeError(`maxReplayEvents must be an integer from 1 to ${INT4_MAX}`);
   }
   const log = (message: string) => (options.log ?? console.log)(`[feed] ${message}`);
   const logError = (message: string) => (options.logError ?? options.log ?? console.error)(`[feed] ERROR: ${message}`);

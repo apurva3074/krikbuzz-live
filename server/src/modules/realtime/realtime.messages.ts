@@ -34,6 +34,12 @@
  *      any seq already sent.
  *   6. Continue live delivery.
  *
+ * Reconnect too far behind (H - S above the server's replay limit): no
+ * replay. Instead the connection proceeds as a fresh one: `ready` with the
+ * snapshot at H, carrying `resumeRejected` = { requestedSince: S, reason:
+ * "replay_too_large" }, then live `ball` events from H+1. The balls in
+ * (S, H] are not sent; the snapshot replaces them.
+ *
  * In both modes the client's next expected `ball` seq is always cursor+1
  * (after `ready`: lastSeq+1; after `resumed`: replayedThroughSeq+1);
  * anything else is a protocol violation.
@@ -123,7 +129,8 @@ export type BallEvent = z.infer<typeof ballEventSchema>;
  * The first message of a fresh connection: the persisted match state after
  * delivery `lastSeq`. `state` holds MatchState's innings fields as stored;
  * `config` the innings limits. Live `ball` events that follow start at
- * lastSeq + 1.
+ * lastSeq + 1. `resumeRejected` is present only when a reconnect's replay
+ * was refused and this snapshot replaces it.
  */
 export const readyMessageSchema = z
   .strictObject({
@@ -156,9 +163,19 @@ export const readyMessageSchema = z
       maxLegalBalls: z.int().min(1).max(INT4_MAX),
       maxWickets: z.int().min(1).max(INT4_MAX),
     }),
+    /** The reconnect cursor that was too far behind to replay. */
+    resumeRejected: z
+      .strictObject({
+        requestedSince: count,
+        reason: z.literal("replay_too_large"),
+      })
+      .optional(),
   })
   .superRefine((m, ctx) => {
     const issue = (message: string) => ctx.addIssue({ code: "custom", message });
+    if (m.resumeRejected !== undefined && m.resumeRejected.requestedSince >= m.lastSeq) {
+      issue("resumeRejected.requestedSince must be behind lastSeq");
+    }
     if (m.state.dismissedBatterIds.length !== m.state.wickets) issue("dismissedBatterIds must hold one batter per wicket");
     if (m.state.wickets > m.config.maxWickets) issue("wickets exceed maxWickets");
     if (m.state.legalBalls > m.config.maxLegalBalls) issue("legalBalls exceed maxLegalBalls");
@@ -168,6 +185,7 @@ export const readyMessageSchema = z
   });
 
 export type ReadyMessage = z.infer<typeof readyMessageSchema>;
+export type ResumeRejection = NonNullable<ReadyMessage["resumeRejected"]>;
 
 /**
  * The `ball` event for a persisted delivery (as returned by
@@ -218,11 +236,12 @@ export class InvalidSnapshotError extends Error {
 
 /**
  * The `ready` message for a snapshot from loadMatchSnapshot. Copies the
- * persisted fields only. Throws InvalidSnapshotError if the snapshot's
- * cursor or identity does not match its state, and a ZodError if the result
- * is not a valid message.
+ * persisted fields only; `resumeRejected` marks a snapshot sent in place of
+ * a refused replay. Throws InvalidSnapshotError if the snapshot's cursor or
+ * identity does not match its state, and a ZodError if the result is not a
+ * valid message.
  */
-export function toReadyMessage(snapshot: MatchSnapshot): ReadyMessage {
+export function toReadyMessage(snapshot: MatchSnapshot, resumeRejected?: ResumeRejection): ReadyMessage {
   const { match, state, config, lastSeq } = snapshot;
   if (lastSeq !== state.lastSeq) {
     throw new InvalidSnapshotError(`lastSeq ${lastSeq} does not match the state's lastSeq ${state.lastSeq}`);
@@ -236,6 +255,7 @@ export function toReadyMessage(snapshot: MatchSnapshot): ReadyMessage {
     match: { name: match.name, status: match.status },
     state: snapshotState(state),
     config: { maxLegalBalls: config.maxLegalBalls, maxWickets: config.maxWickets },
+    ...(resumeRejected === undefined ? {} : { resumeRejected }),
   });
 }
 
