@@ -38,11 +38,14 @@
  * - Live: seq <= cursor is dropped as a duplicate; cursor + 1 is queued; a
  *   gap, or a full send queue, switches back to sync (recovery from the
  *   database, so nothing is lost).
- * - Replay page reads are admitted by ReplaySlots: at most
- *   maxConcurrentReplays at once per instance, FIFO, with at most
- *   maxReplayWaiters waiting (more are closed as "replay_busy", 1013). A slot
- *   covers one page's read and serialization, never the wait for a slow
- *   client, so slow readers cannot hold slots.
+ * - Subscribers' database reads (the snapshot and each replay page) share
+ *   one admission budget per instance, ReadAdmission: at most
+ *   maxConcurrentReads at once, FIFO, with at most maxReadWaiters waiting
+ *   (more are closed as "replay_busy", 1013). A permit covers one read
+ *   attempt and its serialization, never a retry backoff or the wait for a
+ *   slow client, so neither can hold a permit. The feed's own fetch and
+ *   recovery reads need none (one fetch per match; recovery is bounded by
+ *   maxReplayEvents).
  * - Recovery never serves a backlog larger than maxReplayEvents: a
  *   subscriber that falls further behind the feed is closed as a slow
  *   consumer (its reconnect then gets the snapshot fallback), so a slow
@@ -72,7 +75,7 @@ export type SubscriberCloseReason =
   | "send_failed"
   /** PostgreSQL could not provide the data after bounded retries. */
   | "unavailable"
-  /** Too many replays are waiting on this instance; try again later. */
+  /** Too many database reads (snapshots, replay pages) are waiting on this instance; try again later. */
   | "replay_busy"
   /** The feed manager is stopping. */
   | "shutdown";
@@ -120,10 +123,10 @@ export interface FeedLimits {
    * recovery backlog exceeds it is closed as a slow consumer.
    */
   maxReplayEvents: number;
-  /** Replay page reads (read + serialize one page) running at once per instance. */
-  maxConcurrentReplays: number;
-  /** Replay page reads waiting for a slot, FIFO; a replay arriving beyond it is closed as "replay_busy". */
-  maxReplayWaiters: number;
+  /** Subscriber database reads (snapshot or replay page, with its serialization) running at once per instance. */
+  maxConcurrentReads: number;
+  /** Subscriber database reads waiting for a permit, FIFO; a read arriving beyond it closes its subscriber as "replay_busy". */
+  maxReadWaiters: number;
 }
 
 export const MAX_FEED_PAGE_SIZE = 500;
@@ -137,8 +140,8 @@ export const DEFAULT_FEED_LIMITS: Readonly<FeedLimits> = Object.freeze({
   retryMaxDelayMs: 10_000,
   maxSyncAttempts: 5,
   maxReplayEvents: 1_000,
-  maxConcurrentReplays: 16,
-  maxReplayWaiters: 64,
+  maxConcurrentReads: 8,
+  maxReadWaiters: 64,
 });
 
 export interface FeedStats {
@@ -148,10 +151,10 @@ export interface FeedStats {
   fetching: boolean;
 }
 
-export interface ReplayStats {
-  /** Replay page reads holding a slot. */
+export interface ReadStats {
+  /** Subscriber database reads holding a permit. */
   active: number;
-  /** Replay page reads waiting for a slot. */
+  /** Subscriber database reads waiting for a permit. */
   waiting: number;
 }
 
@@ -163,7 +166,9 @@ export interface FeedManager {
   /** Listener callback after (re)connecting: every active feed re-reads from PostgreSQL. */
   onListenerConnected(event: ConnectedEvent): void;
   stats(): FeedStats[];
-  replayStats(): ReplayStats;
+  readStats(): ReadStats;
+  /** True while a new database read would be turned away (every permit taken, waiting queue full). */
+  isSaturated(): boolean;
   /** Ends every subscription ("shutdown") and stops all work. Idempotent. */
   stop(): Promise<void>;
 }
@@ -248,13 +253,14 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
- * FIFO admission for replay page reads: at most `max` hold a slot, at most
- * `maxWaiters` wait. A released slot passes straight to the oldest waiter.
- * A waiter whose subscriber closes is removed at once (its promise rejects
- * with SubscriberClosed), so it never takes a slot. Every release function
- * works once, so a slot is returned exactly once on every exit path.
+ * FIFO admission for subscribers' database reads: at most `max` hold a
+ * permit, at most `maxWaiters` wait. A released permit passes straight to
+ * the oldest waiter. A waiter whose subscriber closes is removed at once (its
+ * promise rejects with SubscriberClosed), so it never takes a permit. Every
+ * release function works once, so a permit is returned exactly once on every
+ * exit path.
  */
-class ReplaySlots {
+class ReadAdmission {
   private active = 0;
   private readonly waiters: { grant: (release: () => void) => void }[] = [];
 
@@ -263,11 +269,16 @@ class ReplaySlots {
     private readonly maxWaiters: number,
   ) {}
 
-  stats(): ReplayStats {
+  stats(): ReadStats {
     return { active: this.active, waiting: this.waiters.length };
   }
 
-  /** Resolves with the slot's release function; null when the waiting queue is full. */
+  /** True when acquire() would return null. */
+  get saturated(): boolean {
+    return this.active >= this.max && this.waiters.length >= this.maxWaiters;
+  }
+
+  /** Resolves with the permit's release function; null when the waiting queue is full. */
   acquire(signal: AbortSignal): Promise<() => void> | null {
     if (signal.aborted) return Promise.reject(new SubscriberClosed());
     if (this.active < this.max) {
@@ -298,7 +309,7 @@ class ReplaySlots {
       if (released) return;
       released = true;
       const next = this.waiters.shift();
-      if (next) next.grant(this.releaser()); // the slot stays taken, by the next waiter
+      if (next) next.grant(this.releaser()); // the permit stays taken, by the next waiter
       else this.active -= 1;
     };
   }
@@ -332,7 +343,7 @@ class Subscriber implements Subscription {
     private readonly limits: FeedLimits,
     private readonly store: FeedStore,
     private readonly log: (message: string) => void,
-    private readonly replaySlots: ReplaySlots,
+    private readonly admission: ReadAdmission,
   ) {}
 
   get lastQueuedSeq(): number | null {
@@ -387,7 +398,7 @@ class Subscriber implements Subscription {
   /** Runs the fresh-connection or reconnect start, then syncs to live. */
   async start(matchId: string): Promise<void> {
     try {
-      const snapshot = await this.withRetries("load the snapshot", () => this.store.loadMatchSnapshot(matchId));
+      const snapshot = await this.withRetries("load the snapshot", () => this.admitted(() => this.store.loadMatchSnapshot(matchId)));
       this.ensureOpen();
       if (snapshot === null) return this.end("match_not_found");
 
@@ -487,8 +498,8 @@ class Subscriber implements Subscription {
    * Sends persisted balls after the cursor: up to `boundary` (replay), or
    * until PostgreSQL has nothing newer (boundary = null). Every seq must be
    * cursor + 1. Each page is read, checked and serialized before any of it is
-   * sent; for a replay, that work holds a replay slot, released before
-   * waiting for the client.
+   * sent; for a replay, each attempt at that work holds a read permit,
+   * released before any retry backoff and before waiting for the client.
    */
   private async fillFromDatabase(matchId: string, boundary: number | null): Promise<void> {
     for (;;) {
@@ -496,19 +507,13 @@ class Subscriber implements Subscription {
       if (boundary !== null && this.cursor! >= boundary) return;
       if (boundary === null) this.ensureBacklogWithinLimit();
       const after = this.cursor!;
-      const release = boundary === null ? null : await this.acquireReplaySlot();
-      let events: FeedEvent[];
-      let pageLength: number;
-      try {
-        const page = await this.withRetries("load deliveries", () =>
-          this.store.loadDeliveriesAfter(matchId, after, this.limits.pageSize),
-        );
+      const loadPage = async (): Promise<{ events: FeedEvent[]; pageLength: number }> => {
+        const page = await this.store.loadDeliveriesAfter(matchId, after, this.limits.pageSize);
         this.ensureOpen();
         if (page.length === 0 && boundary !== null) {
           throw new Error(`replay found no ball after seq ${after}, but the snapshot is at seq ${boundary}`);
         }
-        pageLength = page.length;
-        events = [];
+        const events: FeedEvent[] = [];
         let expected = after + 1;
         for (const delivery of page) {
           if (boundary !== null && delivery.seq > boundary) break; // later balls arrive through the buffer
@@ -516,9 +521,12 @@ class Subscriber implements Subscription {
           events.push(serialize(delivery));
           expected += 1;
         }
-      } finally {
-        release?.();
-      }
+        return { events, pageLength: page.length };
+      };
+      const { events, pageLength } = await this.withRetries(
+        "load deliveries",
+        boundary === null ? loadPage : () => this.admitted(loadPage),
+      );
       for (const event of events) {
         await this.waitForRoom();
         this.ensureOpen();
@@ -530,11 +538,21 @@ class Subscriber implements Subscription {
     }
   }
 
-  /** Waits (FIFO) for a replay slot; a full waiting queue closes the subscriber as "replay_busy". */
-  private acquireReplaySlot(): Promise<() => void> {
-    const acquired = this.replaySlots.acquire(this.abort.signal);
+  /** Runs one database read under a read permit, released when it settles. */
+  private async admitted<T>(work: () => Promise<T>): Promise<T> {
+    const release = await this.acquireReadPermit();
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  }
+
+  /** Waits (FIFO) for a read permit; a full waiting queue closes the subscriber as "replay_busy". */
+  private acquireReadPermit(): Promise<() => void> {
+    const acquired = this.admission.acquire(this.abort.signal);
     if (acquired !== null) return acquired;
-    this.log(`subscriber of ${this.feed.matchId}: too many replays waiting; closing it as busy`);
+    this.log(`subscriber of ${this.feed.matchId}: too many database reads waiting; closing it as busy`);
     this.end("replay_busy");
     throw new SubscriberClosed();
   }
@@ -796,13 +814,13 @@ export function createFeedManager(options: FeedManagerOptions): FeedManager {
   if (!Number.isInteger(limits.maxReplayEvents) || limits.maxReplayEvents < 1 || limits.maxReplayEvents > INT4_MAX) {
     throw new RangeError(`maxReplayEvents must be an integer from 1 to ${INT4_MAX}`);
   }
-  if (!Number.isSafeInteger(limits.maxConcurrentReplays) || limits.maxConcurrentReplays < 1) {
-    throw new RangeError("maxConcurrentReplays must be a positive integer");
+  if (!Number.isSafeInteger(limits.maxConcurrentReads) || limits.maxConcurrentReads < 1) {
+    throw new RangeError("maxConcurrentReads must be a positive integer");
   }
-  if (!Number.isSafeInteger(limits.maxReplayWaiters) || limits.maxReplayWaiters < 0) {
-    throw new RangeError("maxReplayWaiters must be a non-negative integer");
+  if (!Number.isSafeInteger(limits.maxReadWaiters) || limits.maxReadWaiters < 0) {
+    throw new RangeError("maxReadWaiters must be a non-negative integer");
   }
-  const replaySlots = new ReplaySlots(limits.maxConcurrentReplays, limits.maxReplayWaiters);
+  const admission = new ReadAdmission(limits.maxConcurrentReads, limits.maxReadWaiters);
   const log = (message: string) => (options.log ?? console.log)(`[feed] ${message}`);
   const logError = (message: string) => (options.logError ?? options.log ?? console.error)(`[feed] ERROR: ${message}`);
   const feeds = new Map<string, MatchFeed>();
@@ -827,7 +845,7 @@ export function createFeedManager(options: FeedManagerOptions): FeedManager {
         feed = new MatchFeed(matchId, options.store, limits, log, logError, onEmpty);
         feeds.set(matchId, feed);
       }
-      const subscriber = new Subscriber(feed, since, sink, limits, options.store, log, replaySlots);
+      const subscriber = new Subscriber(feed, since, sink, limits, options.store, log, admission);
       feed.subscribers.add(subscriber);
       void subscriber.start(matchId);
       return subscriber;
@@ -851,8 +869,12 @@ export function createFeedManager(options: FeedManagerOptions): FeedManager {
       }));
     },
 
-    replayStats() {
-      return replaySlots.stats();
+    readStats() {
+      return admission.stats();
+    },
+
+    isSaturated() {
+      return admission.saturated;
     },
 
     async stop() {

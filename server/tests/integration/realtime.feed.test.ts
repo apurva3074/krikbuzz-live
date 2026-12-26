@@ -245,17 +245,17 @@ describe("replay limits with PostgreSQL (M2)", () => {
     expect(sink.balls()).toEqual(range((ready.lastSeq as number) + 1, 1_005));
   });
 
-  it("runs concurrent replays at most maxConcurrentReplays at a time, all complete and in order", async () => {
+  it("runs concurrent replays at most maxConcurrentReads at a time, all complete and in order", async () => {
     await seedHistory(HISTORY, 600);
     const { store, counts } = countingStore(600);
-    const { manager } = await startInstance("replay-concurrent", 100, { store, limits: { maxConcurrentReplays: 2 } });
+    const { manager } = await startInstance("replay-concurrent", 100, { store, limits: { maxConcurrentReads: 2 } });
     const sinks = range(0, 9).map(() => new CollectingSink());
     sinks.forEach((sink, i) => manager.subscribe({ matchId: REPLAY_ID, since: i * 10, sink })); // 2 pages each
     await waitUntil(() => sinks.every((sink) => sink.messages.some((m) => m.type === "resumed")), "every replay", 60_000);
     sinks.forEach((sink, i) => expect(sink.balls()).toEqual(range(i * 10 + 1, 600)));
     expect(counts.max).toBeLessThanOrEqual(2);
     expect(counts.max).toBeGreaterThan(0);
-    expect(manager.replayStats()).toEqual({ active: 0, waiting: 0 });
+    expect(manager.readStats()).toEqual({ active: 0, waiting: 0 });
   });
 
   it("turns away a replay beyond the waiting queue as replay_busy and completes the others", async () => {
@@ -270,11 +270,11 @@ describe("replay limits with PostgreSQL (M2)", () => {
         return repo.loadDeliveriesAfter(matchId, after, limit);
       },
     };
-    const { manager } = await startInstance("replay-busy", 100, { store, limits: { maxConcurrentReplays: 1, maxReplayWaiters: 1 } });
+    const { manager } = await startInstance("replay-busy", 100, { store, limits: { maxConcurrentReads: 1, maxReadWaiters: 1 } });
     const sinks = range(0, 2).map(() => new CollectingSink());
     sinks.forEach((sink, i) => manager.subscribe({ matchId: REPLAY_ID, since: i, sink }));
     await waitUntil(() => sinks.some((sink) => sink.closedWith === "replay_busy"), "a replay to be turned away");
-    expect(manager.replayStats()).toEqual({ active: 1, waiting: 1 });
+    expect(manager.readStats()).toEqual({ active: 1, waiting: 1 });
     const busy = sinks.filter((sink) => sink.closedWith === "replay_busy");
     expect(busy).toHaveLength(1);
     expect(busy[0]!.messages).toEqual([]);
@@ -283,6 +283,6 @@ describe("replay limits with PostgreSQL (M2)", () => {
     const served = sinks.filter((sink) => sink.closedWith === null);
     await waitUntil(() => served.every((sink) => sink.messages.some((m) => m.type === "resumed")), "the other replays");
     for (const sink of served) expect(sink.balls()).toEqual(range(sinks.indexOf(sink) + 1, 100));
-    expect(manager.replayStats()).toEqual({ active: 0, waiting: 0 });
+    expect(manager.readStats()).toEqual({ active: 0, waiting: 0 });
   });
 });

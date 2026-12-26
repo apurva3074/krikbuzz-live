@@ -35,8 +35,8 @@ describe("parseEnv", () => {
       WS_MAX_UPGRADES_PER_IP_PER_MINUTE: 30,
       WS_TRUSTED_PROXY_HOPS: 0,
       WS_MAX_REPLAY_EVENTS: 1000,
-      WS_MAX_CONCURRENT_REPLAYS: 16,
-      WS_MAX_REPLAY_WAITERS: 64,
+      WS_MAX_CONCURRENT_DB_READS: 8,
+      WS_MAX_DB_READ_WAITERS: 64,
       DATABASE_POOL_SIZE: 10,
       DATABASE_POOL_TIMEOUT_SECONDS: 10,
       SIMULATOR_DATABASE_POOL_SIZE: 3,
@@ -220,31 +220,31 @@ describe("parseEnv: WebSocket replay limits", () => {
     const env = parseEnv(valid);
     expect({
       maxReplayEvents: env.WS_MAX_REPLAY_EVENTS,
-      maxConcurrentReplays: env.WS_MAX_CONCURRENT_REPLAYS,
-      maxReplayWaiters: env.WS_MAX_REPLAY_WAITERS,
+      maxConcurrentReads: env.WS_MAX_CONCURRENT_DB_READS,
+      maxReadWaiters: env.WS_MAX_DB_READ_WAITERS,
     }).toEqual({
       maxReplayEvents: DEFAULT_FEED_LIMITS.maxReplayEvents,
-      maxConcurrentReplays: DEFAULT_FEED_LIMITS.maxConcurrentReplays,
-      maxReplayWaiters: DEFAULT_FEED_LIMITS.maxReplayWaiters,
+      maxConcurrentReads: DEFAULT_FEED_LIMITS.maxConcurrentReads,
+      maxReadWaiters: DEFAULT_FEED_LIMITS.maxReadWaiters,
     });
   });
 
   it("accepts explicit values, the bounds, and 0 waiters", () => {
-    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "250", WS_MAX_CONCURRENT_REPLAYS: "4", WS_MAX_REPLAY_WAITERS: "0" })).toMatchObject({
+    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "250", WS_MAX_CONCURRENT_DB_READS: "4", WS_MAX_DB_READ_WAITERS: "0" })).toMatchObject({
       WS_MAX_REPLAY_EVENTS: 250,
-      WS_MAX_CONCURRENT_REPLAYS: 4,
-      WS_MAX_REPLAY_WAITERS: 0,
+      WS_MAX_CONCURRENT_DB_READS: 4,
+      WS_MAX_DB_READ_WAITERS: 0,
     });
-    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "1", WS_MAX_CONCURRENT_REPLAYS: "1" }).WS_MAX_REPLAY_EVENTS).toBe(1);
-    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "100000", WS_MAX_CONCURRENT_REPLAYS: "1000", WS_MAX_REPLAY_WAITERS: "1000" }))
-      .toMatchObject({ WS_MAX_REPLAY_EVENTS: 100_000, WS_MAX_CONCURRENT_REPLAYS: 1_000 });
+    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "1", WS_MAX_CONCURRENT_DB_READS: "1" }).WS_MAX_REPLAY_EVENTS).toBe(1);
+    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "100000", WS_MAX_CONCURRENT_DB_READS: "1000", WS_MAX_DB_READ_WAITERS: "1000" }))
+      .toMatchObject({ WS_MAX_REPLAY_EVENTS: 100_000, WS_MAX_CONCURRENT_DB_READS: 1_000 });
   });
 
   it("treats empty strings as unset", () => {
-    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "", WS_MAX_CONCURRENT_REPLAYS: "", WS_MAX_REPLAY_WAITERS: "" })).toMatchObject({
+    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "", WS_MAX_CONCURRENT_DB_READS: "", WS_MAX_DB_READ_WAITERS: "" })).toMatchObject({
       WS_MAX_REPLAY_EVENTS: 1000,
-      WS_MAX_CONCURRENT_REPLAYS: 16,
-      WS_MAX_REPLAY_WAITERS: 64,
+      WS_MAX_CONCURRENT_DB_READS: 8,
+      WS_MAX_DB_READ_WAITERS: 64,
     });
   });
 
@@ -252,11 +252,11 @@ describe("parseEnv: WebSocket replay limits", () => {
     ["WS_MAX_REPLAY_EVENTS", "0"],
     ["WS_MAX_REPLAY_EVENTS", "100001"],
     ["WS_MAX_REPLAY_EVENTS", "12.5"],
-    ["WS_MAX_CONCURRENT_REPLAYS", "0"],
-    ["WS_MAX_CONCURRENT_REPLAYS", "1001"],
-    ["WS_MAX_REPLAY_WAITERS", "-1"],
-    ["WS_MAX_REPLAY_WAITERS", "10001"],
-    ["WS_MAX_REPLAY_WAITERS", "lots"],
+    ["WS_MAX_CONCURRENT_DB_READS", "0"],
+    ["WS_MAX_CONCURRENT_DB_READS", "1001"],
+    ["WS_MAX_DB_READ_WAITERS", "-1"],
+    ["WS_MAX_DB_READ_WAITERS", "10001"],
+    ["WS_MAX_DB_READ_WAITERS", "lots"],
   ])("rejects %s=%s", (key, value) => {
     const issues = issuesFor({ ...valid, [key]: value });
     expect(issues).toHaveLength(1);
@@ -266,13 +266,13 @@ describe("parseEnv: WebSocket replay limits", () => {
   it("keeps a small WS_MAX_CONNECTIONS valid with the default replay limits", () => {
     // Replay limits above the connection limit are unreachable, not invalid.
     expect(parseEnv({ ...valid, WS_MAX_CONNECTIONS: "10", WS_MAX_UNAUTHENTICATED: "10", WS_MAX_CONNECTIONS_PER_IP: "10", WS_MAX_UNAUTHENTICATED_PER_IP: "10", WS_MAX_CONNECTIONS_PER_USER: "5" }))
-      .toMatchObject({ WS_MAX_CONNECTIONS: 10, WS_MAX_CONCURRENT_REPLAYS: 16, WS_MAX_REPLAY_WAITERS: 64 });
+      .toMatchObject({ WS_MAX_CONNECTIONS: 10, WS_MAX_CONCURRENT_DB_READS: 8, WS_MAX_DB_READ_WAITERS: 64 });
   });
 
   it("never includes the received value in error messages", () => {
     let message = "";
     try {
-      parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "7777777", WS_MAX_REPLAY_WAITERS: "-31337" });
+      parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "7777777", WS_MAX_DB_READ_WAITERS: "-31337" });
     } catch (error) {
       message = (error as Error).message;
     }

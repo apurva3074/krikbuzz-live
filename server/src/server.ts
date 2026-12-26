@@ -41,13 +41,13 @@ try {
 
   // Per-match feeds on this instance: they read deliveries from PostgreSQL
   // when notified and serve the WebSocket gateway's subscribers, with
-  // bounded replays (size, concurrency and waiting queue).
+  // bounded replays and one admission budget for subscribers' reads.
   const feeds = createFeedManager({
     store: realtimeRepository,
     limits: {
       maxReplayEvents: env.WS_MAX_REPLAY_EVENTS,
-      maxConcurrentReplays: env.WS_MAX_CONCURRENT_REPLAYS,
-      maxReplayWaiters: env.WS_MAX_REPLAY_WAITERS,
+      maxConcurrentReads: env.WS_MAX_CONCURRENT_DB_READS,
+      maxReadWaiters: env.WS_MAX_DB_READ_WAITERS,
     },
   });
   // Every instance listens for ball notifications on its own connection,
@@ -73,6 +73,7 @@ try {
     server,
     feeds,
     isLiveAvailable: () => listener?.isListening ?? false,
+    isOverloaded: () => feeds.isSaturated(),
     allowedOrigins: env.WS_ALLOWED_ORIGINS,
     trustedProxyHops: env.WS_TRUSTED_PROXY_HOPS,
     limits: {

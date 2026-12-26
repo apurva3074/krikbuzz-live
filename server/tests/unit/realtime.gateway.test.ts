@@ -75,6 +75,7 @@ async function startGateway(
     trustedProxyHops?: number;
     limiter?: ConnectionLimiter;
     log?: (message: string) => void;
+    isOverloaded?: () => boolean;
   } = {},
 ): Promise<Harness> {
   const server = createServer((_req, res) => {
@@ -88,6 +89,7 @@ async function startGateway(
     server,
     feeds,
     isLiveAvailable: () => live.available,
+    isOverloaded: options.isOverloaded,
     allowedOrigins: options.allowedOrigins,
     authenticate: options.authenticate ?? fakeAuthenticate,
     upgradeGate: options.upgradeGate,
@@ -983,5 +985,34 @@ describe("replay admission", () => {
     expect(await done).toEqual({ code: CLOSE_CODES.TRY_AGAIN_LATER, reason: "server busy" });
     await waitUntil(() => h.gateway.stats().connections === 0, "cleanup");
     expect(subscription.unsubscribe).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("database admission saturation", () => {
+  it("refuses upgrades with 503 and Retry-After while the feeds' admission is saturated", async () => {
+    const overload = { saturated: true };
+    const limiter = observedLimiter();
+    const h = await startGateway({ isOverloaded: () => overload.saturated, limiter });
+    expect(await refusal(connect(h.url("?matchId=demo")))).toEqual({ status: 503, retryAfter: "5" });
+    expect(h.gateway.stats().connections).toBe(0);
+    expect(limiterIsEmpty(limiter)).toBe(true); // refused before taking any connection slot
+    overload.saturated = false;
+    await authenticated(h);
+  });
+
+  it("checks live availability first (503 without Retry-After)", async () => {
+    const h = await startGateway({ isOverloaded: () => true });
+    h.live.available = false;
+    expect(await refusal(connect(h.url("?matchId=demo")))).toEqual({ status: 503, retryAfter: undefined });
+  });
+
+  it("does not affect connections that are already open", async () => {
+    const overload = { saturated: false };
+    const h = await startGateway({ isOverloaded: () => overload.saturated });
+    const { ws, subscription } = await authenticated(h);
+    overload.saturated = true;
+    await subscription.params.sink.send(JSON.stringify({ type: "ball", seq: 1 }));
+    expect(ws.readyState).toBe(WebSocket.OPEN);
+    expect(h.gateway.stats().subscribed).toBe(1);
   });
 });

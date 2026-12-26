@@ -31,6 +31,8 @@ import { type ConnectionLease, type ConnectionLimiter, createConnectionLimiter }
 export const WS_PATH = "/ws";
 export const MAX_MATCH_ID_LENGTH = 64;
 export const MAX_INCOMING_MESSAGE_BYTES = 4_096;
+/** Retry-After (seconds) on an upgrade refused because database admission is saturated. */
+export const OVERLOAD_RETRY_AFTER_SECONDS = 5;
 
 /** WebSocket close codes the server sends (docs/realtime.md). */
 export const CLOSE_CODES = {
@@ -111,6 +113,13 @@ export interface GatewayOptions {
   feeds: Pick<FeedManager, "subscribe">;
   /** True while live notifications are being received (e.g. listener.isListening). */
   isLiveAvailable: () => boolean;
+  /**
+   * True while the feeds' database admission is saturated (feeds.isSaturated):
+   * new upgrades are then refused with 503 and Retry-After, before they cost an
+   * authentication lookup. Best effort: a subscriber that still finds the
+   * queue full is closed with 1013.
+   */
+  isOverloaded?: () => boolean;
   /** Browser origins allowed to connect; undefined allows any (production must configure it). */
   allowedOrigins?: readonly string[] | undefined;
   limits?: Partial<GatewayLimits>;
@@ -449,6 +458,7 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
     // Browsers always send Origin; non-browser clients may omit it.
     if (allowedOrigins !== null && origin !== undefined && !allowedOrigins.has(origin)) return refuseUpgrade(socket, 403);
     if (!options.isLiveAvailable()) return refuseUpgrade(socket, 503);
+    if (options.isOverloaded?.()) return refuseUpgrade(socket, 503, OVERLOAD_RETRY_AFTER_SECONDS);
     if (connections.size + pendingUpgrades.size >= limits.maxConnections) return refuseUpgrade(socket, 503);
     if (unauthenticated + pendingUpgrades.size >= limits.maxUnauthenticated) return refuseUpgrade(socket, 503);
     // Last check, so no later refusal has to give the address's slots back.
