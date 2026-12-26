@@ -1,5 +1,15 @@
 import { env } from "../config/env.js";
 import { PrismaClient } from "../generated/prisma/client.js";
+import { describePool, resolvePool } from "./databasePool.js";
+
+/** The main pool: DATABASE_POOL_SIZE connections unless DATABASE_URL sets connection_limit. */
+const mainPool = resolvePool(env.DATABASE_URL, {
+  connectionLimit: env.DATABASE_POOL_SIZE,
+  poolTimeoutSeconds: env.DATABASE_POOL_TIMEOUT_SECONDS,
+});
+
+/** Pool sizes for the startup log; never the URL. */
+export const databasePoolSummary: readonly string[] = [describePool("main", mainPool)];
 
 /**
  * The single shared Prisma Client for the application.
@@ -11,7 +21,7 @@ import { PrismaClient } from "../generated/prisma/client.js";
  * (used by auth.service login) or `omit: { passwordHash: false }`.
  */
 export const prisma = new PrismaClient({
-  datasourceUrl: env.DATABASE_URL,
+  datasourceUrl: mainPool.url,
   omit: {
     user: { passwordHash: true },
   },

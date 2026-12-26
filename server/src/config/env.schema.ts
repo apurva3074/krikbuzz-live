@@ -70,6 +70,12 @@ export const envSchema = z.object({
       { error: "must be a valid postgresql:// connection string" },
     ),
 
+  // Prisma connection pool of this process (see docs/realtime.md, "Database
+  // pools"). Applied to DATABASE_URL as connection_limit / pool_timeout; a
+  // value already present in DATABASE_URL takes precedence.
+  DATABASE_POOL_SIZE: integerSetting(1, 100, 10),
+  DATABASE_POOL_TIMEOUT_SECONDS: integerSetting(1, 120, 10),
+
   // Direct (non-pooled) PostgreSQL URL for the simulator's advisory-lock
   // leadership connection. Optional and deliberately not validated here: the
   // leadership module checks it and, if it is missing or pooled, logs an

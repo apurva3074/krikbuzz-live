@@ -2,7 +2,7 @@
 import { env } from "./config/env.js";
 import { createApp } from "./app.js";
 import { initPasswordHashing } from "./lib/password.js";
-import { prisma } from "./lib/prisma.js";
+import { databasePoolSummary, prisma } from "./lib/prisma.js";
 import { createFeedManager } from "./modules/realtime/realtime.feed.js";
 import { attachRealtimeGateway } from "./modules/realtime/realtime.gateway.js";
 import { startBallNotificationListenerFromEnv } from "./modules/realtime/realtime.listener.js";
@@ -22,6 +22,7 @@ try {
   // Initialises the login dummy hash BEFORE the server accepts requests.
   const server = await startServer({ initPasswordHashing, createApp, port: env.PORT });
 
+  for (const line of databasePoolSummary) console.log(`[database] ${line}`);
   const repository = createSimulatorRepository(prisma);
   // The demo match runs only while this process holds simulator leadership.
   const orchestrator = createSimulatorOrchestrator({

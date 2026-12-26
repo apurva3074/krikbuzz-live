@@ -37,6 +37,8 @@ describe("parseEnv", () => {
       WS_MAX_REPLAY_EVENTS: 1000,
       WS_MAX_CONCURRENT_REPLAYS: 16,
       WS_MAX_REPLAY_WAITERS: 64,
+      DATABASE_POOL_SIZE: 10,
+      DATABASE_POOL_TIMEOUT_SECONDS: 10,
     });
   });
 
@@ -276,5 +278,38 @@ describe("parseEnv: WebSocket replay limits", () => {
     expect(message).toContain("WS_MAX_REPLAY_EVENTS");
     expect(message).not.toContain("7777777");
     expect(message).not.toContain("31337");
+  });
+});
+
+describe("parseEnv: database pool", () => {
+  it("defaults to 10 connections and a 10 s acquire timeout", () => {
+    expect(parseEnv(valid)).toMatchObject({ DATABASE_POOL_SIZE: 10, DATABASE_POOL_TIMEOUT_SECONDS: 10 });
+  });
+
+  it("accepts explicit values and the bounds, and treats empty strings as unset", () => {
+    expect(parseEnv({ ...valid, DATABASE_POOL_SIZE: "25", DATABASE_POOL_TIMEOUT_SECONDS: "30" })).toMatchObject({ DATABASE_POOL_SIZE: 25, DATABASE_POOL_TIMEOUT_SECONDS: 30 });
+    expect(parseEnv({ ...valid, DATABASE_POOL_SIZE: "1", DATABASE_POOL_TIMEOUT_SECONDS: "1" })).toMatchObject({ DATABASE_POOL_SIZE: 1, DATABASE_POOL_TIMEOUT_SECONDS: 1 });
+    expect(parseEnv({ ...valid, DATABASE_POOL_SIZE: "100", DATABASE_POOL_TIMEOUT_SECONDS: "120" })).toMatchObject({ DATABASE_POOL_SIZE: 100, DATABASE_POOL_TIMEOUT_SECONDS: 120 });
+    expect(parseEnv({ ...valid, DATABASE_POOL_SIZE: "", DATABASE_POOL_TIMEOUT_SECONDS: "" })).toMatchObject({ DATABASE_POOL_SIZE: 10, DATABASE_POOL_TIMEOUT_SECONDS: 10 });
+  });
+
+  it.each([
+    ["DATABASE_POOL_SIZE", "0"],
+    ["DATABASE_POOL_SIZE", "101"],
+    ["DATABASE_POOL_SIZE", "2.5"],
+    ["DATABASE_POOL_TIMEOUT_SECONDS", "0"],
+    ["DATABASE_POOL_TIMEOUT_SECONDS", "121"],
+    ["DATABASE_POOL_TIMEOUT_SECONDS", "soon"],
+  ])("rejects %s=%s", (key, value) => {
+    const issues = issuesFor({ ...valid, [key]: value });
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toMatch(new RegExp(`^${key} must `));
+  });
+
+  it("never includes the received value in error messages", () => {
+    const message = issuesFor({ ...valid, DATABASE_POOL_SIZE: "4242", DATABASE_POOL_TIMEOUT_SECONDS: "-9876" }).join("\n");
+    expect(message).toContain("DATABASE_POOL_SIZE");
+    expect(message).not.toContain("4242");
+    expect(message).not.toContain("9876");
   });
 });
