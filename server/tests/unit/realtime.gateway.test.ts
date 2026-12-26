@@ -973,3 +973,15 @@ describe("per-user connection limit", () => {
     await waitUntil(() => h.gateway.stats().connections === 0 && limiterIsEmpty(limiter), "cleanup");
   });
 });
+
+describe("replay admission", () => {
+  it("closes a connection the feed turned away as replay_busy with 1013 and reason \"server busy\"", async () => {
+    const h = await startGateway();
+    const { ws, subscription } = await authenticated(h, "?matchId=demo&since=5");
+    const done = closed(ws);
+    subscription.params.sink.close("replay_busy");
+    expect(await done).toEqual({ code: CLOSE_CODES.TRY_AGAIN_LATER, reason: "server busy" });
+    await waitUntil(() => h.gateway.stats().connections === 0, "cleanup");
+    expect(subscription.unsubscribe).toHaveBeenCalledTimes(1);
+  });
+});

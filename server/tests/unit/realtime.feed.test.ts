@@ -952,3 +952,205 @@ describe("overflow recovery cannot bypass the replay limit (M2)", () => {
     expect(sink.closedWith).toBeNull();
   });
 });
+
+describe("replay slots: bounded, FIFO replay page reads (M2)", () => {
+  /** Holds every replay read (after < below) until released, in arrival order. */
+  function holdReplayReads(below: number) {
+    const held: { after: number; release: () => void }[] = [];
+    store.beforeDeliveries = (after) =>
+      after < below ? new Promise<void>((resolve) => held.push({ after, release: resolve })) : undefined;
+    return held;
+  }
+
+  /** Releases held reads one at a time, oldest first, until none is left; checks the limits at every step. */
+  async function releaseAll(held: { release: () => void }[], limits = { active: 16, waiting: 64 }) {
+    for (let guard = 0; guard < 1_000 && held.length > 0; guard += 1) {
+      held.shift()!.release();
+      await flush();
+      // Every replay read in flight is held here until released.
+      expect(held.length).toBeLessThanOrEqual(limits.active);
+      expect(manager.replayStats().active).toBeLessThanOrEqual(limits.active);
+      expect(manager.replayStats().waiting).toBeLessThanOrEqual(limits.waiting);
+    }
+  }
+
+  const replayReads = (below: number) => store.deliveryCalls.filter((call) => call.after < below).map((call) => call.after);
+
+  it("never runs more than 16 replay reads at once, never queues more than 64, and turns away the rest with replay_busy", async () => {
+    store.commit(200);
+    const held = holdReplayReads(200);
+    const sinks = range(0, 99).map(() => new FakeSink());
+    sinks.forEach((sink, i) => manager.subscribe({ matchId: "demo", since: i, sink }));
+    await flush();
+
+    expect(manager.replayStats()).toEqual({ active: 16, waiting: 64 });
+    expect(held).toHaveLength(16);
+    expect(store.maxActiveDeliveryCalls).toBe(16);
+    const busy = sinks.filter((sink) => sink.closedWith === "replay_busy");
+    expect(busy).toEqual(sinks.slice(80)); // the last 20 to arrive
+    expect(busy.every((sink) => sink.messages.length === 0)).toBe(true);
+
+    await releaseAll(held);
+    expect(manager.replayStats()).toEqual({ active: 0, waiting: 0 });
+    sinks.slice(0, 80).forEach((sink, i) => {
+      expect(sink.balls()).toEqual(range(i + 1, 200));
+      expect(sink.messages.at(-1)).toMatchObject({ type: "resumed", requestedSince: i, replayedThroughSeq: 200 });
+    });
+    expect(logs.filter((line) => line.includes("too many replays waiting"))).toHaveLength(20);
+  });
+
+  it("grants slots in arrival order (FIFO)", async () => {
+    setUp({ maxConcurrentReplays: 1 });
+    store.commit(20);
+    const held = holdReplayReads(20);
+    for (const since of [3, 0, 7, 1]) manager.subscribe({ matchId: "demo", since, sink: new FakeSink() });
+    await flush();
+    expect(manager.replayStats()).toEqual({ active: 1, waiting: 3 });
+    await releaseAll(held, { active: 1, waiting: 64 });
+    expect(replayReads(20)).toEqual([3, 0, 7, 1]);
+  });
+
+  it("holds a slot per page: a long replay queues behind waiting ones for its next page", async () => {
+    setUp({ maxConcurrentReplays: 1, maxQueuedMessages: 5_000 });
+    store.commit(600);
+    const held = holdReplayReads(600);
+    const long = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: 0, sink: long }); // pages after 0 and after 500
+    manager.subscribe({ matchId: "demo", since: 590, sink: new FakeSink() }); // one page
+    await flush();
+    await releaseAll(held, { active: 1, waiting: 64 });
+    expect(replayReads(600)).toEqual([0, 590, 500]);
+    expect(long.balls()).toEqual(range(1, 600));
+  });
+
+  it("does not let a client that stops reading hold a slot", async () => {
+    setUp({ maxConcurrentReplays: 1, maxQueuedMessages: 8 });
+    store.commit(400);
+    const stalled = new FakeSink("never");
+    const stalledSub = manager.subscribe({ matchId: "demo", since: 0, sink: stalled });
+    await flush();
+    expect(stalledSub.state).toBe("starting"); // stuck sending its replay
+    expect(manager.replayStats()).toEqual({ active: 0, waiting: 0 });
+
+    const other = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: 390, sink: other });
+    await flush();
+    expect(other.balls()).toEqual(range(391, 400));
+  });
+
+  it("removes a waiter whose subscriber disconnects; it never reads", async () => {
+    setUp({ maxConcurrentReplays: 1 });
+    store.commit(20);
+    const held = holdReplayReads(20);
+    manager.subscribe({ matchId: "demo", since: 0, sink: new FakeSink() });
+    const leaving = manager.subscribe({ matchId: "demo", since: 1, sink: new FakeSink() });
+    const staying = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: 2, sink: staying });
+    await flush();
+    expect(manager.replayStats()).toEqual({ active: 1, waiting: 2 });
+
+    leaving.unsubscribe();
+    expect(manager.replayStats()).toEqual({ active: 1, waiting: 1 });
+    await releaseAll(held, { active: 1, waiting: 64 });
+    expect(replayReads(20)).toEqual([0, 2]);
+    expect(staying.balls()).toEqual(range(3, 20));
+    expect(manager.replayStats()).toEqual({ active: 0, waiting: 0 });
+  });
+
+  it("releases the slot of a replay that fails (a corrupt ball), so the next one runs", async () => {
+    setUp({ maxConcurrentReplays: 1 });
+    store.commit(20);
+    store.corrupt.add(5);
+    const failing = new FakeSink();
+    const next = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: 0, sink: failing });
+    manager.subscribe({ matchId: "demo", since: 10, sink: next });
+    await flush();
+    expect(failing.closedWith).toBe("unavailable");
+    expect(failing.balls()).toEqual([]); // the page is checked before any of it is sent
+    expect(next.balls()).toEqual(range(11, 20));
+    expect(manager.replayStats()).toEqual({ active: 0, waiting: 0 });
+  });
+
+  it("releases the slot of a replay whose database reads keep failing", async () => {
+    setUp({ maxConcurrentReplays: 1 });
+    store.commit(20);
+    store.beforeDeliveries = (after) => {
+      if (after === 0) throw new SimulatorRepositoryError("DATABASE_ERROR", "connection refused");
+    };
+    const failing = new FakeSink();
+    const next = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: 0, sink: failing });
+    manager.subscribe({ matchId: "demo", since: 10, sink: next });
+    await flush();
+    expect(manager.replayStats()).toEqual({ active: 1, waiting: 1 }); // retrying within its slot
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(failing.closedWith).toBe("unavailable");
+    expect(next.balls()).toEqual(range(11, 20));
+    expect(manager.replayStats()).toEqual({ active: 0, waiting: 0 });
+  });
+
+  it("shutdown removes every waiter at once and frees the active slots when their reads return", async () => {
+    setUp({ maxConcurrentReplays: 2 });
+    store.commit(20);
+    const held = holdReplayReads(20);
+    const sinks = range(0, 5).map(() => new FakeSink());
+    sinks.forEach((sink, i) => manager.subscribe({ matchId: "demo", since: i, sink }));
+    await flush();
+    expect(manager.replayStats()).toEqual({ active: 2, waiting: 4 });
+
+    await manager.stop();
+    expect(manager.replayStats()).toEqual({ active: 2, waiting: 0 }); // two reads still in flight
+    expect(sinks.every((sink) => sink.closedWith === "shutdown")).toBe(true);
+    held.splice(0).forEach((read) => read.release());
+    await flush();
+    expect(manager.replayStats()).toEqual({ active: 0, waiting: 0 });
+    expect(replayReads(20)).toEqual([0, 1]);
+    expect(sinks.every((sink) => sink.balls().length === 0)).toBe(true);
+  });
+
+  it("takes no slot for an empty replay, a snapshot fallback or a fresh connection", async () => {
+    setUp({ maxConcurrentReplays: 1, maxReplayWaiters: 0 });
+    store.commit(1_100);
+    const held = holdReplayReads(1_100);
+    manager.subscribe({ matchId: "demo", since: 1_000, sink: new FakeSink() }); // holds the only slot
+    await flush();
+    const fresh = new FakeSink();
+    const empty = new FakeSink();
+    const fallback = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: null, sink: fresh });
+    manager.subscribe({ matchId: "demo", since: 1_100, sink: empty });
+    manager.subscribe({ matchId: "demo", since: 0, sink: fallback });
+    await flush();
+    expect(fresh.types()).toEqual(["ready"]);
+    expect(empty.types()).toEqual(["resumed"]);
+    expect(fallback.messages[0]).toMatchObject({ type: "ready", resumeRejected: { requestedSince: 0 } });
+    const busy = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: 1_050, sink: busy }); // no waiting allowed
+    await flush();
+    expect(busy.closedWith).toBe("replay_busy");
+    await releaseAll(held, { active: 1, waiting: 0 });
+  });
+
+  it("does not use replay slots for recovery reads", async () => {
+    setUp({ maxConcurrentReplays: 1, maxReplayWaiters: 0, maxQueuedMessages: 2 });
+    manager.subscribe({ matchId: "demo", since: null, sink: new FakeSink() });
+    const recovering = new FakeSink({ delayMs: 10 });
+    manager.subscribe({ matchId: "demo", since: null, sink: recovering });
+    await flush();
+    await commitAndNotify(20); // overflows the queue: recovered from PostgreSQL
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(recovering.balls()).toEqual(range(1, 20));
+    expect(recovering.closedWith).toBeNull();
+    expect(manager.replayStats()).toEqual({ active: 0, waiting: 0 });
+  });
+
+  it.each([
+    ["maxConcurrentReplays", 0],
+    ["maxConcurrentReplays", 1.5],
+    ["maxReplayWaiters", -1],
+    ["maxReplayWaiters", Number.NaN],
+  ] as const)("rejects %s = %s", (name, value) => {
+    expect(() => createFeedManager({ store: new FakeStore(), limits: { [name]: value } })).toThrow(RangeError);
+  });
+});

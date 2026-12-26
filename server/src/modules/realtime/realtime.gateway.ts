@@ -38,7 +38,7 @@ export const CLOSE_CODES = {
   GOING_AWAY: 1001,
   /** Server-side failure (database unavailable, send failed, internal error). */
   INTERNAL_ERROR: 1011,
-  /** Client too slow (backpressure); reconnect with since = last seq applied. */
+  /** Client too slow (backpressure), or too many replays waiting; reconnect with since = last seq applied. */
   TRY_AGAIN_LATER: 1013,
   /** Malformed, binary, unexpected or repeated client message. */
   BAD_MESSAGE: 4400,
@@ -63,6 +63,7 @@ const FEED_CLOSE: Record<SubscriberCloseReason, { code: number; reason: string }
   slow_consumer: { code: CLOSE_CODES.TRY_AGAIN_LATER, reason: "too slow" },
   send_failed: { code: CLOSE_CODES.INTERNAL_ERROR, reason: "send failed" },
   unavailable: { code: CLOSE_CODES.INTERNAL_ERROR, reason: "temporarily unavailable" },
+  replay_busy: { code: CLOSE_CODES.TRY_AGAIN_LATER, reason: "server busy" },
   shutdown: { code: CLOSE_CODES.GOING_AWAY, reason: "server shutting down" },
 };
 
