@@ -263,36 +263,16 @@ describe("ready message", () => {
   });
 });
 
-describe("ready message replacing a refused replay (resumeRejected)", () => {
-  const rejection = { requestedSince: 5, reason: "replay_too_large" } as const;
-
-  it("carries the rejected cursor next to the snapshot", () => {
-    const message = toReadyMessage(snapshotAfter(30), rejection);
-    expect(message).toMatchObject({ type: "ready", lastSeq: 30, resumeRejected: { requestedSince: 5, reason: "replay_too_large" } });
-    expect(readyMessageSchema.safeParse(message).success).toBe(true);
-  });
-
-  it("leaves a fresh connection's ready message without the field", () => {
+describe("ready message: no replay-rejection field (every reconnect is replayed in full)", () => {
+  it("never carries resumeRejected", () => {
     const message = toReadyMessage(snapshotAfter(30));
     expect("resumeRejected" in message).toBe(false);
     expect(JSON.stringify(message)).not.toContain("resumeRejected");
   });
 
-  it("accepts a rejected cursor of 0", () => {
-    expect(toReadyMessage(snapshotAfter(30), { requestedSince: 0, reason: "replay_too_large" }).resumeRejected!.requestedSince).toBe(0);
-  });
-
-  it.each<[string, unknown]>([
-    ["a cursor at lastSeq", { requestedSince: 30, reason: "replay_too_large" }],
-    ["a cursor ahead of lastSeq", { requestedSince: 31, reason: "replay_too_large" }],
-    ["a negative cursor", { requestedSince: -1, reason: "replay_too_large" }],
-    ["another reason", { requestedSince: 5, reason: "busy" }],
-    ["an extra field", { ...rejection, limit: 1000 }],
-    ["a missing reason", { requestedSince: 5 }],
-    ["null", null],
-  ])("rejects %s", (_label, resumeRejected) => {
+  it("rejects a ready message that carries resumeRejected (strict schema)", () => {
     const valid = toReadyMessage(snapshotAfter(30));
-    expect(readyMessageSchema.safeParse({ ...valid, resumeRejected }).success).toBe(false);
+    expect(readyMessageSchema.safeParse({ ...valid, resumeRejected: { requestedSince: 5, reason: "replay_too_large" } }).success).toBe(false);
   });
 });
 

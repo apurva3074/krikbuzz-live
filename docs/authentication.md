@@ -45,7 +45,10 @@ production install without dev dependencies (`tsx` is dev-only). Configuration
 comes from the same validated loader as the server: real environment
 variables, falling back to `server/.env`. A production deployment must
 therefore provide the production `DATABASE_URL` (and the other required
-variables) in the environment where the command runs.
+variables) in the environment where the command runs. With
+`NODE_ENV=production` that includes `WS_ALLOWED_ORIGINS`: the CLI loads
+the same validated production configuration as the server, which refuses
+to load without it, even though the CLI itself opens no WebSocket.
 
 ### Step 1 — confirm the target database
 

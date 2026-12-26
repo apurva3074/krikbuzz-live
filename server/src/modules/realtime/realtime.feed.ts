@@ -26,10 +26,12 @@
  *   send `ready` (cursor = snapshot.lastSeq) -> sync -> live.
  * - Reconnect (since = S): buffer live events -> capture H =
  *   snapshot.lastSeq -> replay (S, H] from PostgreSQL -> send
- *   `resumed(S, H)` -> sync -> live.
- * - Reconnect too far behind (H - S > maxReplayEvents): no replay; send
- *   `ready` with the snapshot at H and `resumeRejected`, then continue as a
- *   fresh connection (sync -> live).
+ *   `resumed(S, H)` -> sync -> live. Every reconnect replays in full,
+ *   however far behind: in pages of `pageSize`, each page read under a read
+ *   permit, and sent through the bounded queue (the client's own pace sets
+ *   the speed), so memory stays bounded by one page plus the queue and the
+ *   live buffer (which, on overflow, is discarded and refilled from
+ *   PostgreSQL).
  * - Sync: drain the buffer in seq order, dropping seq <= cursor; a gap, or a
  *   buffer that overflowed and was discarded, is filled from PostgreSQL
  *   before continuing. Only when the buffer is empty does the subscriber go
@@ -45,11 +47,12 @@
  *   attempt and its serialization, never a retry backoff or the wait for a
  *   slow client, so neither can hold a permit. The feed's own fetch and
  *   recovery reads need none (one fetch per match; recovery is bounded by
- *   maxReplayEvents).
- * - Recovery never serves a backlog larger than maxReplayEvents: a
+ *   maxRecoveryBacklog).
+ * - Recovery never serves a backlog larger than maxRecoveryBacklog: a live
  *   subscriber that falls further behind the feed is closed as a slow
- *   consumer (its reconnect then gets the snapshot fallback), so a slow
- *   reader cannot turn recovery into an unlimited replay.
+ *   consumer, so a slow reader cannot turn recovery (whose reads hold no
+ *   permit) into an unlimited replay outside the admission budget. Its
+ *   reconnect then replays under read admission like any other.
  * - Messages go to the sink one at a time through a bounded queue. A send
  *   that does not complete within `sendTimeoutMs` closes the subscriber as a
  *   slow consumer; others are never affected.
@@ -121,11 +124,12 @@ export interface FeedLimits {
   /** Database attempts per subscriber operation before closing it as unavailable. */
   maxSyncAttempts: number;
   /**
-   * Most balls served to one subscriber from PostgreSQL: a reconnect further
-   * behind gets the snapshot instead of a replay, and a subscriber whose
-   * recovery backlog exceeds it is closed as a slow consumer.
+   * Most balls a live subscriber may fall behind the feed and still be caught
+   * up by recovery (reads without a permit); further behind it is closed as
+   * a slow consumer. Never applies to a reconnect's own replay, which is
+   * always complete.
    */
-  maxReplayEvents: number;
+  maxRecoveryBacklog: number;
   /** Subscriber database reads (snapshot or replay page, with its serialization) running at once per instance. */
   maxConcurrentReads: number;
   /** Subscriber database reads waiting for a permit, FIFO; a read arriving beyond it closes its subscriber as "replay_busy". */
@@ -142,7 +146,7 @@ export const DEFAULT_FEED_LIMITS: Readonly<FeedLimits> = Object.freeze({
   retryBaseDelayMs: 500,
   retryMaxDelayMs: 10_000,
   maxSyncAttempts: 5,
-  maxReplayEvents: 1_000,
+  maxRecoveryBacklog: 1_000,
   maxConcurrentReads: 8,
   maxReadWaiters: 64,
 });
@@ -416,16 +420,13 @@ class Subscriber implements Subscription {
 
       const boundary = snapshot.lastSeq; // H
       if (this.since !== null && this.since > boundary) return this.end("invalid_cursor");
-      const replayTooLarge = this.since !== null && boundary - this.since > this.limits.maxReplayEvents;
-      if (this.since === null || replayTooLarge) {
-        // A fresh connection, or a reconnect too far behind to replay: the
-        // snapshot at H replaces the balls before it (none of them is read).
-        const rejection = replayTooLarge ? ({ requestedSince: this.since!, reason: "replay_too_large" } as const) : undefined;
-        if (rejection) this.log(`subscriber of ${matchId}: replay of ${boundary - rejection.requestedSince} balls refused; sending the snapshot`);
+      if (this.since === null) {
+        // A fresh connection: the snapshot at H replaces the balls before it (none of them is read).
         await this.waitForRoom();
-        this.push({ data: JSON.stringify(toReadyMessage(snapshot, rejection)), cursorAfter: boundary });
+        this.push({ data: JSON.stringify(toReadyMessage(snapshot)), cursorAfter: boundary });
         this.cursor = boundary;
       } else {
+        // A reconnect: replay every ball in (S, H], however many.
         this.cursor = this.since;
         await this.fillFromDatabase(matchId, boundary);
         await this.waitForRoom();
@@ -594,14 +595,14 @@ class Subscriber implements Subscription {
   }
 
   /**
-   * Recovery serves at most maxReplayEvents balls behind the feed: a
+   * Recovery serves at most maxRecoveryBacklog balls behind the feed: a
    * subscriber further behind is reading slower than the match is played, and
    * is closed as a slow consumer rather than replayed from PostgreSQL without
    * end. Checked before every recovery page.
    */
   private ensureBacklogWithinLimit(): void {
     const head = this.feed.lastFetchedSeq;
-    if (head === null || head - this.cursor! <= this.limits.maxReplayEvents) return;
+    if (head === null || head - this.cursor! <= this.limits.maxRecoveryBacklog) return;
     this.log(`subscriber of ${this.feed.matchId}: ${head - this.cursor!} balls behind the feed; closing it as a slow consumer`);
     this.end("slow_consumer");
     throw new SubscriberClosed();
@@ -830,8 +831,8 @@ export function createFeedManager(options: FeedManagerOptions): FeedManager {
   if (!Number.isInteger(limits.pageSize) || limits.pageSize < 1 || limits.pageSize > MAX_FEED_PAGE_SIZE) {
     throw new RangeError(`pageSize must be an integer from 1 to ${MAX_FEED_PAGE_SIZE}`);
   }
-  if (!Number.isInteger(limits.maxReplayEvents) || limits.maxReplayEvents < 1 || limits.maxReplayEvents > INT4_MAX) {
-    throw new RangeError(`maxReplayEvents must be an integer from 1 to ${INT4_MAX}`);
+  if (!Number.isInteger(limits.maxRecoveryBacklog) || limits.maxRecoveryBacklog < 1 || limits.maxRecoveryBacklog > INT4_MAX) {
+    throw new RangeError(`maxRecoveryBacklog must be an integer from 1 to ${INT4_MAX}`);
   }
   if (!Number.isSafeInteger(limits.maxConcurrentReads) || limits.maxConcurrentReads < 1) {
     throw new RangeError("maxConcurrentReads must be a positive integer");

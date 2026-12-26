@@ -61,7 +61,7 @@ try {
     store: realtimeRepository,
     retryRandom: Math.random,
     limits: {
-      maxReplayEvents: env.WS_MAX_REPLAY_EVENTS,
+      maxRecoveryBacklog: env.WS_MAX_RECOVERY_BACKLOG,
       maxConcurrentReads: env.WS_MAX_CONCURRENT_DB_READS,
       maxReadWaiters: env.WS_MAX_DB_READ_WAITERS,
     },
@@ -92,6 +92,8 @@ try {
     isLiveAvailable: () => listener?.isListening ?? false,
     isOverloaded: () => feeds.isSaturated(),
     allowedOrigins: env.WS_ALLOWED_ORIGINS,
+    // Browser pages on localhost may connect outside production only.
+    allowLocalhostOrigins: env.NODE_ENV !== "production",
     trustedProxyHops: env.WS_TRUSTED_PROXY_HOPS,
     limits: {
       maxConnections: env.WS_MAX_CONNECTIONS,

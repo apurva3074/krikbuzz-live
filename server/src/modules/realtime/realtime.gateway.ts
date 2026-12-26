@@ -2,19 +2,27 @@
  * WebSocket gateway for live matches: `/ws?matchId=<id>[&since=<seq>]`.
  * See docs/realtime.md for the client-facing protocol.
  *
- * Per connection:
+ * Public: no token is required. Per connection:
  *   1. HTTP upgrade: the per-address upgrade rate, path, query, Origin, live
  *      availability and connection limits (per instance, then per client
  *      address) are checked BEFORE upgrading (plain HTTP 4xx/5xx otherwise).
- *   2. The first message must be `{"type":"auth","token":"<JWT>"}` within
- *      `authTimeoutMs`. It is verified with the shared
- *      authenticateAccessTokenWithExpiry() (no duplicate JWT or user logic);
- *      only FAN users may subscribe, up to maxConnectionsPerUser at once.
- *   3. Then the connection subscribes to the MatchFeed, which alone decides
- *      what is sent and in which order (`ready`/`resumed`/`ball`). The gateway
- *      is only the SubscriberSink transport adapter; it adds no queue.
- *   4. It closes at token expiry, on a missed heartbeat pong, on transport
- *      backpressure, or when the feed ends the subscription.
+ *      A request without an Origin header (a non-browser client) passes the
+ *      Origin check; one with an Origin must be in `allowedOrigins`, or be a
+ *      localhost origin when `allowLocalhostOrigins` (never in production).
+ *   2. On upgrade the connection subscribes to the MatchFeed at once, from
+ *      the query alone (`since` absent: snapshot; `since=S`: replay). The
+ *      feed alone decides what is sent and in which order
+ *      (`ready`/`resumed`/`ball`); the gateway is only the SubscriberSink
+ *      transport adapter and adds no queue.
+ *   3. Optionally, the client may send ONE `{"type":"auth","token":"<JWT>"}`
+ *      message, at any time. It is verified with the shared
+ *      authenticateAccessTokenWithExpiry(); a valid token of ANY role is
+ *      accepted (the connection then counts against maxConnectionsPerUser
+ *      and closes with 4401 when the token expires); an invalid one closes
+ *      with 4401. Delivery never depends on it. Any other client message
+ *      closes with 4400.
+ *   4. It closes on a missed heartbeat pong, on transport backpressure, or
+ *      when the feed ends the subscription.
  */
 import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
@@ -45,13 +53,11 @@ export const CLOSE_CODES = {
   TRY_AGAIN_LATER: 1013,
   /** Malformed, binary, unexpected or repeated client message. */
   BAD_MESSAGE: 4400,
-  /** Invalid or expired token, or the token expired during the connection. */
+  /** An optional token was invalid or expired, or expired during the connection. */
   UNAUTHENTICATED: 4401,
-  /** Authenticated, but not a FAN. */
-  FORBIDDEN: 4403,
   /** The match does not exist. */
   MATCH_NOT_FOUND: 4404,
-  /** No authentication message within the timeout. */
+  /** An optional token's verification did not finish within the timeout. */
   AUTH_TIMEOUT: 4408,
   /** `since` is ahead of the match's persisted history. */
   INVALID_CURSOR: 4409,
@@ -72,19 +78,19 @@ const FEED_CLOSE: Record<SubscriberCloseReason, { code: number; reason: string }
 };
 
 export interface GatewayLimits {
-  /** Open WebSocket connections (authenticated or not), including upgrades in progress. */
+  /** Open WebSocket connections (anonymous or not), including upgrades in progress. */
   maxConnections: number;
-  /** Connections that have not authenticated yet (counted within maxConnections). */
+  /** Anonymous connections, i.e. without a verified token (counted within maxConnections). */
   maxUnauthenticated: number;
   /** Open connections per client address (IPv4 address or IPv6 /64), including upgrades in progress. */
   maxConnectionsPerIp: number;
-  /** Connections per client address that have not authenticated yet; counted until the socket is gone. */
+  /** Anonymous connections per client address; counted until the socket is gone. */
   maxUnauthenticatedPerIp: number;
   /** Upgrade attempts per client address per minute, refused or not. */
   maxUpgradesPerIpPerMinute: number;
-  /** Authenticated connections per user; more are closed with 4429 after authentication. */
+  /** Connections per user that sent a valid optional token; more are closed with 4429. Anonymous ones are never counted. */
   maxConnectionsPerUser: number;
-  /** Time allowed for the authentication message (and its verification). */
+  /** Time allowed to verify an optional token once its message arrived. */
   authTimeoutMs: number;
   /** Ping interval; a client that has not answered the previous ping is terminated. */
   heartbeatIntervalMs: number;
@@ -96,10 +102,10 @@ export interface GatewayLimits {
 
 export const DEFAULT_GATEWAY_LIMITS: Readonly<GatewayLimits> = Object.freeze({
   maxConnections: 1_000,
-  maxUnauthenticated: 100,
-  maxConnectionsPerIp: 20,
-  maxUnauthenticatedPerIp: 10,
-  maxUpgradesPerIpPerMinute: 30,
+  maxUnauthenticated: 1_000,
+  maxConnectionsPerIp: 500,
+  maxUnauthenticatedPerIp: 500,
+  maxUpgradesPerIpPerMinute: 100,
   maxConnectionsPerUser: 5,
   authTimeoutMs: 5_000,
   heartbeatIntervalMs: 30_000,
@@ -122,8 +128,14 @@ export interface GatewayOptions {
    * queue full is closed with 1013.
    */
   isOverloaded?: () => boolean;
-  /** Browser origins allowed to connect; undefined allows any (production must configure it). */
+  /**
+   * Browser origins allowed to connect (exact scheme://host[:port]). A request
+   * without an Origin header is always allowed. Undefined = no configured
+   * origin: only localhost ones, if allowLocalhostOrigins, are accepted.
+   */
   allowedOrigins?: readonly string[] | undefined;
+  /** Also accept http(s) origins on localhost, 127.0.0.1 or [::1], any port. Development and tests only. */
+  allowLocalhostOrigins?: boolean;
   limits?: Partial<GatewayLimits>;
   /**
    * Proxies in front of the server that append to X-Forwarded-For (0 to
@@ -149,9 +161,12 @@ export interface GatewayStats {
   connections: number;
   /** Accepted upgrades whose handshake has not completed yet. */
   pendingUpgrades: number;
+  /** Connections without a verified token (anonymous), counted until closing starts. */
   unauthenticated: number;
+  /** Open connections whose optional token was verified. */
+  authenticated: number;
   subscribed: number;
-  /** Timers owned by connections (auth, expiry, heartbeat, close handshake). */
+  /** Timers owned by connections (token verification, expiry, heartbeat, close handshake). */
   timers: number;
 }
 
@@ -196,6 +211,19 @@ const STATUS_TEXT: Record<number, string> = {
   503: "Service Unavailable",
 };
 
+const LOCALHOST_NAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/** True for an exact http(s) origin on localhost, 127.0.0.1 or [::1] (any port). */
+export function isLocalhostOrigin(origin: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  return (url.protocol === "http:" || url.protocol === "https:") && url.origin === origin && LOCALHOST_NAMES.has(url.hostname);
+}
+
 /** Answers a refused upgrade with a plain HTTP response, then closes the socket. */
 function refuseUpgrade(socket: Duplex, status: number, retryAfterSeconds?: number): void {
   if (socket.destroyed) return;
@@ -211,7 +239,11 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
   const limits: GatewayLimits = { ...DEFAULT_GATEWAY_LIMITS, ...options.limits };
   const authenticate = options.authenticate ?? authenticateAccessTokenWithExpiry;
   const log = (message: string) => (options.log ?? console.log)(`[ws] ${message}`);
-  const allowedOrigins = options.allowedOrigins === undefined ? null : new Set(options.allowedOrigins);
+  const allowedOrigins = new Set(options.allowedOrigins ?? []);
+  const allowLocalhostOrigins = options.allowLocalhostOrigins ?? false;
+  /** Browsers always send Origin; a request without one (a non-browser client) is never refused for it. */
+  const originAllowed = (origin: string | undefined): boolean =>
+    origin === undefined || allowedOrigins.has(origin) || (allowLocalhostOrigins && isLocalhostOrigin(origin));
   const trustedProxyHops = options.trustedProxyHops ?? 0;
   if (!Number.isInteger(trustedProxyHops) || trustedProxyHops < 0 || trustedProxyHops > MAX_TRUSTED_PROXY_HOPS) {
     throw new RangeError(`trustedProxyHops must be an integer from 0 to ${MAX_TRUSTED_PROXY_HOPS}`);
@@ -256,14 +288,16 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
   }
 
   class Connection implements SubscriberSink {
-    private state: "authenticating" | "verifying" | "subscribed" | "closing" | "closed" = "authenticating";
+    private state: "subscribed" | "closing" | "closed" = "subscribed";
+    /** The optional token: none sent, being verified, or verified. */
+    private auth: "anonymous" | "verifying" | "authenticated" = "anonymous";
     private subscription: Subscription | null = null;
     private alive = true;
-    private stopAuthTimer: (() => void) | null;
+    private stopAuthTimer: (() => void) | null = null;
     private stopExpiryTimer: (() => void) | null = null;
     private stopHeartbeat: () => void;
     private stopCloseTimer: (() => void) | null = null;
-    private counted = true; // counted in `unauthenticated`
+    private counted = true; // counted in `unauthenticated` (anonymous)
     private resolveClosed!: () => void;
     readonly closed = new Promise<void>((resolve) => {
       this.resolveClosed = resolve;
@@ -271,9 +305,9 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
 
     constructor(
       private readonly ws: WebSocket,
-      private readonly matchId: string,
-      private readonly since: number | null,
-      /** Per-address (and per-user) slots, released at cleanup. */
+      matchId: string,
+      since: number | null,
+      /** Per-address (and, with a token, per-user) slots, released at cleanup. */
       private readonly lease: ConnectionLease,
     ) {
       unauthenticated += 1;
@@ -287,12 +321,20 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
         this.cleanup();
         ws.terminate();
       });
-      this.stopAuthTimer = startTimer(() => this.closeWith(CLOSE_CODES.AUTH_TIMEOUT, "authentication timeout"), limits.authTimeoutMs);
       this.stopHeartbeat = startTimer(() => this.heartbeat(), limits.heartbeatIntervalMs, true);
+      // Public: the query alone starts the snapshot or the replay.
+      const subscription = options.feeds.subscribe({ matchId, since, sink: this });
+      // The feed may end it synchronously (e.g. shutting down): never keep a subscription past release().
+      if (this.state === "subscribed") this.subscription = subscription;
+      else subscription.unsubscribe();
     }
 
     get isSubscribed(): boolean {
       return this.state === "subscribed";
+    }
+
+    get isAuthenticated(): boolean {
+      return this.state === "subscribed" && this.auth === "authenticated";
     }
 
     private heartbeat(): void {
@@ -311,13 +353,9 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
     }
 
     private onMessage(data: RawData, isBinary: boolean): void {
-      if (this.state !== "authenticating") {
-        // One auth message only, and clients send nothing after it.
-        if (this.state === "verifying" || this.state === "subscribed") {
-          this.closeWith(CLOSE_CODES.BAD_MESSAGE, "unexpected message");
-        }
-        return;
-      }
+      if (this.state !== "subscribed") return;
+      // At most one optional auth message; clients send nothing else.
+      if (this.auth !== "anonymous") return this.closeWith(CLOSE_CODES.BAD_MESSAGE, "unexpected message");
       if (isBinary) return this.closeWith(CLOSE_CODES.BAD_MESSAGE, "binary messages are not accepted");
       let json: unknown;
       try {
@@ -326,16 +364,19 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
         return this.closeWith(CLOSE_CODES.BAD_MESSAGE, "malformed JSON");
       }
       const parsed = authMessageSchema.safeParse(json);
-      if (!parsed.success) return this.closeWith(CLOSE_CODES.BAD_MESSAGE, "the first message must be an auth message");
-      this.state = "verifying";
-      void this.authenticateAndSubscribe(parsed.data.token);
+      if (!parsed.success) return this.closeWith(CLOSE_CODES.BAD_MESSAGE, "the only accepted message is an optional auth message");
+      this.auth = "verifying";
+      this.stopAuthTimer = startTimer(() => this.closeWith(CLOSE_CODES.AUTH_TIMEOUT, "authentication timeout"), limits.authTimeoutMs);
+      void this.verifyToken(parsed.data.token);
     }
 
-    private async authenticateAndSubscribe(token: string): Promise<void> {
+    /** Verifies an optional token. Any role is accepted; delivery is unaffected either way. */
+    private async verifyToken(token: string): Promise<void> {
       let result: { user: AuthUser; expiresAt: Date };
       try {
         result = await authenticate(token);
       } catch (error) {
+        if (this.state !== "subscribed") return;
         if (error instanceof AppError && error.status === 401) {
           return this.closeWith(CLOSE_CODES.UNAUTHENTICATED, "invalid or expired token");
         }
@@ -347,12 +388,11 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
         log(`authentication failed: ${error instanceof Error ? error.name : "unknown error"}`);
         return this.closeWith(CLOSE_CODES.INTERNAL_ERROR, "authentication unavailable");
       }
-      if (this.state !== "verifying") return; // closed meanwhile (e.g. auth timeout)
-      if (result.user.role !== "FAN") return this.closeWith(CLOSE_CODES.FORBIDDEN, "fans only");
+      if (this.state !== "subscribed" || this.auth !== "verifying") return; // closed meanwhile (e.g. verification timeout)
       const remainingMs = result.expiresAt.getTime() - Date.now();
       if (remainingMs <= 0) return this.closeWith(CLOSE_CODES.UNAUTHENTICATED, "token expired");
       // Checked and counted with no await since the state check above, so
-      // concurrent authentications of one user cannot exceed the limit.
+      // concurrent verifications for one user cannot exceed the limit.
       if (!this.lease.acquireUser(result.user.id)) {
         return this.closeWith(CLOSE_CODES.TOO_MANY_CONNECTIONS, "too many connections");
       }
@@ -361,12 +401,11 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
       this.stopAuthTimer = null;
       this.uncount();
       this.lease.markAuthenticated();
-      this.state = "subscribed";
+      this.auth = "authenticated";
       this.stopExpiryTimer = startTimer(
         () => this.closeWith(CLOSE_CODES.UNAUTHENTICATED, "token expired"),
         Math.min(remainingMs, MAX_TIMER_MS),
       );
-      this.subscription = options.feeds.subscribe({ matchId: this.matchId, since: this.since, sink: this });
     }
 
     /** SubscriberSink: resolves once ws has written the frame to the socket. */
@@ -461,9 +500,7 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
     const params = parseConnectParams(url);
     if (!params.ok) return refuseUpgrade(socket, 400);
 
-    const origin = request.headers.origin;
-    // Browsers always send Origin; non-browser clients may omit it.
-    if (allowedOrigins !== null && origin !== undefined && !allowedOrigins.has(origin)) return refuseUpgrade(socket, 403);
+    if (!originAllowed(request.headers.origin)) return refuseUpgrade(socket, 403);
     if (!options.isLiveAvailable()) return refuseUpgrade(socket, 503);
     if (options.isOverloaded?.()) return refuseUpgrade(socket, 503, OVERLOAD_RETRY_AFTER_SECONDS);
     if (connections.size + pendingUpgrades.size >= limits.maxConnections) return refuseUpgrade(socket, 503);
@@ -529,15 +566,23 @@ export function attachRealtimeGateway(options: GatewayOptions): Gateway {
   }
 
   options.server.on("upgrade", onUpgrade);
-  if (allowedOrigins === null) {
-    log("WS_ALLOWED_ORIGINS is not set: WebSocket connections are accepted from any origin (set it in production)");
+  if (allowedOrigins.size === 0) {
+    log(
+      "WS_ALLOWED_ORIGINS is not set: browser connections are accepted only from " +
+        (allowLocalhostOrigins ? "localhost origins" : "no origin at all") +
+        "; clients that send no Origin header are unaffected",
+    );
   }
 
   return {
     stats() {
       let subscribed = 0;
-      for (const connection of connections) if (connection.isSubscribed) subscribed += 1;
-      return { connections: connections.size, pendingUpgrades: pendingUpgrades.size, unauthenticated, subscribed, timers };
+      let authenticated = 0;
+      for (const connection of connections) {
+        if (connection.isSubscribed) subscribed += 1;
+        if (connection.isAuthenticated) authenticated += 1;
+      }
+      return { connections: connections.size, pendingUpgrades: pendingUpgrades.size, unauthenticated, authenticated, subscribed, timers };
     },
 
     close() {

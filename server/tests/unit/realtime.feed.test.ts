@@ -801,10 +801,10 @@ describe("feed fetch failures (H2)", () => {
   });
 });
 
-describe("replay size limit and snapshot fallback (M2)", () => {
+describe("complete replay: no replay size limit, no snapshot fallback", () => {
   const readyOf = (sink: FakeSink) => sink.messages.find((m) => m.type === "ready");
 
-  it("replays exactly maxReplayEvents (1000) balls", async () => {
+  it("replays exactly 1000 balls", async () => {
     setUp({ maxQueuedMessages: 5_000 });
     store.commit(1_000);
     const sink = new FakeSink();
@@ -817,40 +817,34 @@ describe("replay size limit and snapshot fallback (M2)", () => {
     expect(sub.state).toBe("live");
   });
 
-  it("sends the snapshot with resumeRejected instead of replaying 1001 balls, reading no history", async () => {
-    store.commit(1_001);
+  it("replays every ball beyond the previous 1000-ball threshold, in pages of at most 500, without a snapshot", async () => {
+    store.commit(1_250);
     const sink = new FakeSink();
     const sub = manager.subscribe({ matchId: "demo", since: 0, sink });
     await flush();
-    expect(sink.types()).toEqual(["ready"]);
-    expect(readyOf(sink)).toMatchObject({ lastSeq: 1_001, resumeRejected: { requestedSince: 0, reason: "replay_too_large" } });
-    expect(store.deliveryCalls.every((call) => call.after >= 1_001)).toBe(true);
+    expect(sink.types().filter((t) => t === "ready")).toHaveLength(0);
+    expect(sink.balls()).toEqual(range(1, 1_250));
+    expect(sink.messages.at(-1)).toEqual({ type: "resumed", matchId: "demo", requestedSince: 0, replayedThroughSeq: 1_250 });
+    expect(store.deliveryCalls.every((call) => call.limit <= 500)).toBe(true);
     expect(sub.state).toBe("live");
-    expect(sub.lastSentSeq).toBe(1_001);
+    expect(sink.closedWith).toBeNull();
 
     await commitAndNotify(2);
-    expect(sink.balls()).toEqual([1_002, 1_003]);
+    expect(sink.balls().slice(-2)).toEqual([1_251, 1_252]);
   });
 
-  it.each([
-    ["5 (1001 behind)", 5, "fallback"],
-    ["6 (1000 behind)", 6, "replay"],
-  ] as const)("with H = 1006, since = %s gets a %s", async (_label, since, outcome) => {
-    setUp({ maxQueuedMessages: 5_000 });
-    store.commit(1_006);
-    const sink = new FakeSink();
-    manager.subscribe({ matchId: "demo", since, sink });
-    await flush();
-    if (outcome === "fallback") {
-      expect(sink.messages).toHaveLength(1);
-      expect(readyOf(sink)).toMatchObject({ lastSeq: 1_006, resumeRejected: { requestedSince: since } });
-    } else {
-      expect(sink.balls()).toEqual(range(7, 1_006));
-      expect(sink.messages.at(-1)).toMatchObject({ type: "resumed", requestedSince: 6, replayedThroughSeq: 1_006 });
-    }
+  it("paces a long replay to a slow client through the bounded queue, losing and repeating nothing", async () => {
+    setUp({ maxQueuedMessages: 8 });
+    store.commit(1_200);
+    const sink = new FakeSink({ delayMs: 1 });
+    const sub = manager.subscribe({ matchId: "demo", since: 100, sink });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sink.balls()).toEqual(range(101, 1_200));
+    expect(sink.messages.at(-1)).toMatchObject({ type: "resumed", requestedSince: 100, replayedThroughSeq: 1_200 });
+    expect(sub.state).toBe("live");
   });
 
-  it("delivers live balls committed during the fallback after the snapshot, without gaps or duplicates", async () => {
+  it("delivers live balls committed during a long replay after resumed, without gaps or duplicates", async () => {
     store.commit(1_100);
     manager.subscribe({ matchId: "demo", since: null, sink: new FakeSink() }); // keeps the feed positioned
     await flush();
@@ -861,30 +855,17 @@ describe("replay size limit and snapshot fallback (M2)", () => {
       store.commit(5);
       manager.onNotification({ matchId: "demo", seq: store.visible });
     };
-    const before = store.deliveryCalls.length;
     const sink = new FakeSink();
     const sub = manager.subscribe({ matchId: "demo", since: 50, sink });
     await flush();
     await commitAndNotify(3);
 
-    expect(sink.messages[0]).toMatchObject({ type: "ready", lastSeq: 1_100, resumeRejected: { requestedSince: 50 } });
-    expect(sink.balls()).toEqual(range(1_101, 1_108));
-    expect(sink.types().filter((t) => t === "ready")).toHaveLength(1);
-    expect(store.deliveryCalls.slice(before).every((call) => call.after >= 1_100)).toBe(true); // no history read
+    expect(sink.types().filter((t) => t === "ready")).toHaveLength(0);
+    expect(sink.balls()).toEqual(range(51, 1_108)); // the replay (51..1100), then the buffered and live balls
+    const resumedAt = sink.messages.findIndex((m) => m.type === "resumed");
+    expect(sink.messages[resumedAt]).toMatchObject({ requestedSince: 50, replayedThroughSeq: 1_100 });
+    expect(sink.messages.slice(resumedAt + 1).map((m) => m.seq)).toEqual(range(1_101, 1_108));
     expect(sub.state).toBe("live");
-  });
-
-  it.each([
-    [9, "fallback"],
-    [10, "replay"],
-  ] as const)("honours a configured limit (10): since = %i of 20 gets a %s", async (since, outcome) => {
-    setUp({ maxReplayEvents: 10 });
-    store.commit(20);
-    const sink = new FakeSink();
-    manager.subscribe({ matchId: "demo", since, sink });
-    await flush();
-    if (outcome === "fallback") expect(sink.types()).toEqual(["ready"]);
-    else expect(sink.balls()).toEqual(range(11, 20));
   });
 
   it("still closes a cursor ahead of the history with invalid_cursor", async () => {
@@ -893,15 +874,15 @@ describe("replay size limit and snapshot fallback (M2)", () => {
     await expect(sub.closed).resolves.toBe("invalid_cursor");
   });
 
-  it.each([0, -1, 1.5])("rejects maxReplayEvents = %s", (value) => {
-    expect(() => createFeedManager({ store: new FakeStore(), limits: { maxReplayEvents: value } })).toThrow(RangeError);
+  it.each([0, -1, 1.5])("rejects maxRecoveryBacklog = %s", (value) => {
+    expect(() => createFeedManager({ store: new FakeStore(), limits: { maxRecoveryBacklog: value } })).toThrow(RangeError);
   });
 });
 
-describe("overflow recovery cannot bypass the replay limit (M2)", () => {
-  const LIMITS = { maxReplayEvents: 50, maxQueuedMessages: 4, maxBufferedEvents: 5 };
+describe("a live subscriber's recovery backlog stays bounded (slow-consumer protection)", () => {
+  const LIMITS = { maxRecoveryBacklog: 50, maxQueuedMessages: 4, maxBufferedEvents: 5 };
 
-  it("closes a subscriber that falls more than maxReplayEvents behind, instead of replaying without end", async () => {
+  it("closes a live subscriber that falls more than maxRecoveryBacklog behind, instead of catching it up without end", async () => {
     setUp(LIMITS);
     manager.subscribe({ matchId: "demo", since: null, sink: new FakeSink() }); // keeps the feed fetching
     const slow = new FakeSink({ delayMs: 100 }); // 10 balls/s while the match produces 50/s
@@ -915,15 +896,18 @@ describe("overflow recovery cannot bypass the replay limit (M2)", () => {
     expect(slow.closedWith).toBe("slow_consumer");
     await expect(sub.closed).resolves.toBe("slow_consumer");
     expect(slow.balls()).toEqual(range(1, slow.balls().length)); // in order, nothing skipped
-    // No read ever started further behind than the limit (plus the balls the feed had not fetched yet).
-    expect(Math.max(...store.readBacklogs)).toBeLessThanOrEqual(LIMITS.maxReplayEvents + 2);
+    // No recovery read ever started further behind than the limit (plus the balls the feed had not fetched yet).
+    expect(Math.max(...store.readBacklogs)).toBeLessThanOrEqual(LIMITS.maxRecoveryBacklog + 2);
     expect(logs.some((line) => line.includes("balls behind the feed; closing it as a slow consumer"))).toBe(true);
 
-    // Its reconnect is too far behind to replay, so it gets the snapshot.
+    // Its reconnect replays everything it missed, under read admission: no snapshot fallback.
+    const cursor = slow.balls().at(-1) ?? 0;
     const reconnect = new FakeSink();
-    manager.subscribe({ matchId: "demo", since: slow.balls().at(-1) ?? 0, sink: reconnect });
+    manager.subscribe({ matchId: "demo", since: cursor, sink: reconnect });
     await flush();
-    expect(reconnect.messages[0]).toMatchObject({ type: "ready", lastSeq: store.visible, resumeRejected: { reason: "replay_too_large" } });
+    expect(reconnect.types().filter((t) => t === "ready")).toHaveLength(0);
+    expect(reconnect.balls()).toEqual(range(cursor + 1, store.visible));
+    expect(reconnect.messages.at(-1)).toMatchObject({ type: "resumed", requestedSince: cursor, replayedThroughSeq: store.visible });
   });
 
   it("still recovers a consumer whose backlog stays within the limit, losing nothing", async () => {
@@ -943,13 +927,13 @@ describe("overflow recovery cannot bypass the replay limit (M2)", () => {
     expect(slow.balls().at(-1)).toBe(41);
   });
 
-  it("does not limit a reconnect's own replay, which the start check already bounds", async () => {
+  it("does not limit a reconnect's own replay, even far beyond maxRecoveryBacklog", async () => {
     setUp({ ...LIMITS, maxQueuedMessages: 256 });
-    store.commit(50);
+    store.commit(500);
     const sink = new FakeSink();
     manager.subscribe({ matchId: "demo", since: 0, sink });
     await flush();
-    expect(sink.balls()).toEqual(range(1, 50));
+    expect(sink.balls()).toEqual(range(1, 500));
     expect(sink.closedWith).toBeNull();
   });
 });

@@ -174,7 +174,7 @@ describe("feeds with PostgreSQL notifications", () => {
   });
 });
 
-describe("replay limits with PostgreSQL (M2)", () => {
+describe("complete replays with PostgreSQL (no replay limit)", () => {
   const REPLAY_ID = "replay-it";
   const HISTORY = simulateMatch({ matchId: REPLAY_ID, seed: 23, deliveries: 1_010 });
 
@@ -212,37 +212,33 @@ describe("replay limits with PostgreSQL (M2)", () => {
     expect(sink.messages.some((m) => m.type === "ready")).toBe(false);
   });
 
-  it("sends the snapshot with resumeRejected for 1001 behind, then live balls from H + 1", async () => {
+  it("replays every ball beyond the previous 1000-ball threshold (1001 behind), then live balls from H + 1", async () => {
     await seedHistory(HISTORY, 1_001);
     const { manager } = await startInstance("replay-1001");
     const sink = new CollectingSink();
     manager.subscribe({ matchId: REPLAY_ID, since: 0, sink });
-    await waitUntil(() => sink.messages.length === 1, "ready");
-    expect(sink.messages[0]).toMatchObject({
-      type: "ready",
-      matchId: REPLAY_ID,
-      lastSeq: 1_001,
-      resumeRejected: { requestedSince: 0, reason: "replay_too_large" },
-      state: { legalBalls: HISTORY.before[1_001]!.legalBalls, runs: HISTORY.before[1_001]!.runs },
-    });
+    await waitUntil(() => sink.messages.some((m) => m.type === "resumed"), "resumed");
+    expect(sink.messages.some((m) => m.type === "ready")).toBe(false);
+    expect(sink.balls()).toEqual(range(1, 1_001));
+    expect(sink.messages.at(-1)).toMatchObject({ type: "resumed", requestedSince: 0, replayedThroughSeq: 1_001 });
 
     for (const seq of [1_002, 1_003, 1_004]) await persistReplayBall(seq);
-    await waitUntil(() => sink.balls().length === 3, "three live balls");
-    expect(sink.balls()).toEqual([1_002, 1_003, 1_004]);
-    expect(sink.messages.filter((m) => m.type === "ready")).toHaveLength(1);
+    await waitUntil(() => sink.balls().length === 1_004, "three live balls");
+    expect(sink.balls()).toEqual(range(1, 1_004));
   });
 
-  it("delivers balls committed while the fallback starts exactly once, after the snapshot", async () => {
+  it("delivers balls committed while a long replay starts exactly once, after resumed", async () => {
     await seedHistory(HISTORY, 1_001);
     const { manager } = await startInstance("replay-overlap");
     const sink = new CollectingSink();
     manager.subscribe({ matchId: REPLAY_ID, since: 0, sink });
-    // Committed concurrently with the subscription start: some may be in the snapshot, some after it.
+    // Committed concurrently with the subscription start: some may be in the replay boundary, some after it.
     for (const seq of [1_002, 1_003, 1_004, 1_005]) await persistReplayBall(seq);
-    await waitUntil(() => sink.messages[0] !== undefined && (sink.messages[0].lastSeq as number) + sink.balls().length === 1_005, "every ball");
-    const ready = sink.messages[0]!;
-    expect(ready).toMatchObject({ type: "ready", resumeRejected: { requestedSince: 0 } });
-    expect(sink.balls()).toEqual(range((ready.lastSeq as number) + 1, 1_005));
+    await waitUntil(() => sink.balls().length === 1_005, "every ball");
+    expect(sink.balls()).toEqual(range(1, 1_005)); // in order, each exactly once
+    const resumed = sink.messages.find((m) => m.type === "resumed")!;
+    expect(resumed).toMatchObject({ requestedSince: 0 });
+    expect(sink.messages.some((m) => m.type === "ready")).toBe(false);
   });
 
   it("runs concurrent replays at most maxConcurrentReads at a time, all complete and in order", async () => {

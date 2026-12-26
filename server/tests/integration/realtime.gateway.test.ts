@@ -17,9 +17,10 @@ import { seedHistory } from "../support/seed-history.js";
 import { simulateMatch } from "../support/simulated-match.js";
 
 /**
- * The gateway end to end on the dedicated TEST database (guarded): the real
- * app on a real HTTP server, real JWTs and users, the real listener, feeds
- * and repository, and balls persisted through persistDelivery.
+ * The PUBLIC gateway end to end on the dedicated TEST database (guarded): the
+ * real app on a real HTTP server, the real listener, feeds and repository,
+ * and balls persisted through persistDelivery. Clients connect anonymously
+ * unless a test sends the optional token (real JWTs and users).
  */
 vi.setConfig({ testTimeout: 90_000 });
 
@@ -55,8 +56,8 @@ interface Client {
   closed: Promise<{ code: number; reason: string }>;
 }
 
-async function connect(query: string, token: string | null): Promise<Client> {
-  const ws = new WebSocket(`${baseUrl}/ws${query}`);
+async function connect(query: string, token: string | null = null, options: WebSocket.ClientOptions = {}): Promise<Client> {
+  const ws = new WebSocket(`${baseUrl}/ws${query}`, options);
   ws.on("error", () => {});
   clients.push(ws);
   const received: Client["received"] = [];
@@ -105,7 +106,13 @@ beforeEach(async () => {
     log: () => {},
   });
   expect(await listener.ready).toBe(true);
-  gateway = attachRealtimeGateway({ server, feeds, isLiveAvailable: () => listener.isListening, log: () => {} });
+  gateway = attachRealtimeGateway({
+    server,
+    feeds,
+    isLiveAvailable: () => listener.isListening,
+    allowedOrigins: ["https://app.example.com"],
+    log: () => {},
+  });
 });
 
 afterEach(async () => {
@@ -121,10 +128,10 @@ afterAll(async () => {
   await prisma.$disconnect();
 });
 
-describe("WebSocket gateway with PostgreSQL", () => {
-  it("sends a fresh FAN connection ready, then each persisted ball once, in order", async () => {
+describe("public WebSocket gateway with PostgreSQL", () => {
+  it("sends an anonymous fresh connection ready, then each persisted ball once, in order", async () => {
     for (let i = 0; i < 3; i += 1) await persistNext();
-    const client = await connect(`?matchId=${MATCH_ID}`, fanToken);
+    const client = await connect(`?matchId=${MATCH_ID}`); // no token, no message
     await waitUntil(() => client.received.length === 1, "ready");
     expect(client.received[0]).toMatchObject({ type: "ready", matchId: MATCH_ID, lastSeq: 3 });
 
@@ -134,12 +141,13 @@ describe("WebSocket gateway with PostgreSQL", () => {
     expect(client.received.filter((m) => m.type === "ready")).toHaveLength(1);
     const ball = client.received.find((m) => m.seq === 4)!;
     expect(Object.keys(ball)).toContain("runsAfter");
+    expect(Number.isInteger(ball.seq)).toBe(true);
     expect(ball).not.toHaveProperty("id");
   });
 
-  it("replays missed balls and resumed to a reconnecting client, then continues live without duplicates", async () => {
+  it("replays missed balls and resumed to an anonymous reconnect, then continues live without duplicates", async () => {
     for (let i = 0; i < 10; i += 1) await persistNext();
-    const client = await connect(`?matchId=${MATCH_ID}&since=6`, fanToken);
+    const client = await connect(`?matchId=${MATCH_ID}&since=6`);
     await waitUntil(() => client.received.some((m) => m.type === "resumed"), "resumed");
     expect(client.received).toEqual([
       ...range(7, 10).map((seq) => expect.objectContaining({ type: "ball", seq })),
@@ -152,20 +160,27 @@ describe("WebSocket gateway with PostgreSQL", () => {
   });
 
   it("closes an unknown match with 4404", async () => {
-    const client = await connect("?matchId=no-such-match", fanToken);
+    const client = await connect("?matchId=no-such-match");
     expect((await client.closed).code).toBe(CLOSE_CODES.MATCH_NOT_FOUND);
   });
 
   it("closes a cursor ahead of the history with 4409", async () => {
     await persistNext();
-    const client = await connect(`?matchId=${MATCH_ID}&since=50`, fanToken);
+    const client = await connect(`?matchId=${MATCH_ID}&since=50`);
     expect((await client.closed).code).toBe(CLOSE_CODES.INVALID_CURSOR);
   });
 
-  it("rejects an ADMIN with 4403", async () => {
-    const client = await connect(`?matchId=${MATCH_ID}`, adminToken);
-    expect((await client.closed).code).toBe(CLOSE_CODES.FORBIDDEN);
-    expect(client.received).toEqual([]);
+  it.each([
+    ["FAN", () => fanToken],
+    ["ADMIN", () => adminToken],
+  ])("accepts a valid optional %s token and keeps delivering", async (_role, token) => {
+    await persistNext();
+    const client = await connect(`?matchId=${MATCH_ID}`, token());
+    await waitUntil(() => gateway.stats().authenticated === 1, "the token to be verified");
+    await persistNext();
+    await waitUntil(() => balls(client).length === 1, "a live ball");
+    expect(client.received[0]).toMatchObject({ type: "ready", lastSeq: 1 });
+    expect(balls(client)).toEqual([2]);
   });
 
   it.each<[string, () => string]>([
@@ -175,62 +190,49 @@ describe("WebSocket gateway with PostgreSQL", () => {
       "an expired token",
       () => jwt.sign({}, env.JWT_SECRET, { algorithm: "HS256", issuer: JWT_ISSUER, audience: JWT_AUDIENCE, subject: fanId, expiresIn: -10 }),
     ],
-  ])("rejects %s with 4401", async (_label, token) => {
+  ])("closes a connection that sends %s with 4401", async (_label, token) => {
     const client = await connect(`?matchId=${MATCH_ID}`, token());
     expect((await client.closed).code).toBe(CLOSE_CODES.UNAUTHENTICATED);
-    expect(client.received).toEqual([]);
   });
 
-  it("closes a FAN's 6th connection with 4429 and accepts another FAN, then the same FAN once a slot is free", async () => {
+  it("limits connections per token user (4429) but never anonymous ones", async () => {
     const own: Client[] = [];
     for (let i = 0; i < 5; i += 1) own.push(await connect(`?matchId=${MATCH_ID}`, fanToken));
-    await waitUntil(() => own.every((client) => client.received.length === 1), "five ready");
+    await waitUntil(() => gateway.stats().authenticated === 5, "five verified tokens");
 
     const sixth = await connect(`?matchId=${MATCH_ID}`, fanToken);
     expect(await sixth.closed).toEqual({ code: CLOSE_CODES.TOO_MANY_CONNECTIONS, reason: "too many connections" });
-    expect(sixth.received).toEqual([]);
 
-    const otherFan = await createUser("fan2@example.com", "FAN");
-    const other = await connect(`?matchId=${MATCH_ID}`, signAccessToken(otherFan.id));
-    await waitUntil(() => other.received.length === 1, "the other FAN's ready");
-    expect(other.received[0]).toMatchObject({ type: "ready" });
-
-    own[0]!.ws.close();
-    await own[0]!.closed;
-    await waitUntil(() => gateway.stats().connections === 5, "the closed connection's cleanup");
-    const again = await connect(`?matchId=${MATCH_ID}`, fanToken);
-    await waitUntil(() => again.received.length === 1, "ready after a slot was freed");
-    expect(again.received[0]).toMatchObject({ type: "ready" });
+    const anonymous = await Promise.all(Array.from({ length: 6 }, () => connect(`?matchId=${MATCH_ID}`)));
+    await waitUntil(() => anonymous.every((client) => client.received.length === 1), "six anonymous ready");
   });
 
-  it("over the replay limit sends the snapshot with resumeRejected, within it the full replay, then live balls", async () => {
+  it("replays every ball beyond the previous 1000-ball threshold, without a snapshot fallback, then live balls", async () => {
     const LONG_ID = "ws-replay-it";
-    const LONG = simulateMatch({ matchId: LONG_ID, seed: 29, deliveries: 1_005 });
-    await seedHistory(LONG, 1_001);
+    const LONG = simulateMatch({ matchId: LONG_ID, seed: 29, deliveries: 1_205 });
+    await seedHistory(LONG, 1_201);
 
-    const tooFar = await connect(`?matchId=${LONG_ID}&since=0`, fanToken); // 1001 behind
-    await waitUntil(() => tooFar.received.length === 1, "ready");
-    expect(tooFar.received[0]).toMatchObject({
-      type: "ready",
-      matchId: LONG_ID,
-      lastSeq: 1_001,
-      resumeRejected: { requestedSince: 0, reason: "replay_too_large" },
-    });
+    const far = await connect(`?matchId=${LONG_ID}&since=0`); // 1201 behind
+    await waitUntil(() => far.received.some((m) => m.type === "resumed"), "resumed", 60_000);
+    expect(far.received.filter((m) => m.type === "ready")).toHaveLength(0);
+    expect(balls(far)).toEqual(range(1, 1_201));
+    expect(far.received.at(-1)).toEqual({ type: "resumed", matchId: LONG_ID, requestedSince: 0, replayedThroughSeq: 1_201 });
 
-    const within = await connect(`?matchId=${LONG_ID}&since=1`, fanToken); // 1000 behind
-    await waitUntil(() => within.received.some((m) => m.type === "resumed"), "resumed", 60_000);
-    expect(balls(within)).toEqual(range(2, 1_001));
-    expect(within.received.at(-1)).toEqual({ type: "resumed", matchId: LONG_ID, requestedSince: 1, replayedThroughSeq: 1_001 });
+    await repo.persistDelivery({ matchId: LONG_ID, expectedLastSeq: 1_201, delivery: LONG.deliveries[1_201]!, nextState: LONG.before[1_202]! });
+    await waitUntil(() => balls(far).length === 1_202, "the live ball");
+    expect(balls(far).at(-1)).toBe(1_202);
+  });
 
-    await repo.persistDelivery({ matchId: LONG_ID, expectedLastSeq: 1_001, delivery: LONG.deliveries[1_001]!, nextState: LONG.before[1_002]! });
-    await waitUntil(() => balls(tooFar).length === 1 && balls(within).length === 1_001, "the live ball on both");
-    expect(balls(tooFar)).toEqual([1_002]);
-    expect(balls(within).at(-1)).toBe(1_002);
+  it("accepts requests without Origin and from configured origins, and refuses other browser origins with 403", async () => {
+    await connect(`?matchId=${MATCH_ID}`);
+    await connect(`?matchId=${MATCH_ID}`, null, { origin: "https://app.example.com" });
+    await expect(connect(`?matchId=${MATCH_ID}`, null, { origin: "https://evil.example.com" })).rejects.toThrow("HTTP 403");
+    await expect(connect(`?matchId=${MATCH_ID}`, null, { origin: "http://localhost:5173" })).rejects.toThrow("HTTP 403"); // localhost not allowed here
   });
 
   it("refuses upgrades with 503 while the listener is down", async () => {
     await listener.stop();
-    await expect(connect(`?matchId=${MATCH_ID}`, fanToken)).rejects.toThrow("HTTP 503");
+    await expect(connect(`?matchId=${MATCH_ID}`)).rejects.toThrow("HTTP 503");
   });
 
   it("keeps HTTP routes working on the same server", async () => {
@@ -239,7 +241,7 @@ describe("WebSocket gateway with PostgreSQL", () => {
   });
 
   it("closes every client with 1001 on shutdown and unsubscribes it from its feed", async () => {
-    const a = await connect(`?matchId=${MATCH_ID}`, fanToken);
+    const a = await connect(`?matchId=${MATCH_ID}`);
     const b = await connect(`?matchId=${MATCH_ID}`, fanToken);
     await waitUntil(() => a.received.length === 1 && b.received.length === 1, "both ready");
     expect(feeds.stats()[0]!.subscribers).toBe(2);
@@ -248,6 +250,6 @@ describe("WebSocket gateway with PostgreSQL", () => {
     expect((await a.closed).code).toBe(CLOSE_CODES.GOING_AWAY);
     expect((await b.closed).code).toBe(CLOSE_CODES.GOING_AWAY);
     expect(feeds.stats()).toEqual([]);
-    expect(gateway.stats()).toEqual({ connections: 0, pendingUpgrades: 0, unauthenticated: 0, subscribed: 0, timers: 0 });
+    expect(gateway.stats()).toEqual({ connections: 0, pendingUpgrades: 0, unauthenticated: 0, authenticated: 0, subscribed: 0, timers: 0 });
   });
 });

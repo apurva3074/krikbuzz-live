@@ -28,13 +28,13 @@ describe("parseEnv", () => {
       JWT_EXPIRES_IN: "1h",
       BCRYPT_ROUNDS: 12,
       WS_MAX_CONNECTIONS: 1000,
-      WS_MAX_UNAUTHENTICATED: 100,
+      WS_MAX_UNAUTHENTICATED: 1000,
       WS_MAX_CONNECTIONS_PER_USER: 5,
-      WS_MAX_CONNECTIONS_PER_IP: 20,
-      WS_MAX_UNAUTHENTICATED_PER_IP: 10,
-      WS_MAX_UPGRADES_PER_IP_PER_MINUTE: 30,
+      WS_MAX_CONNECTIONS_PER_IP: 500,
+      WS_MAX_UNAUTHENTICATED_PER_IP: 500,
+      WS_MAX_UPGRADES_PER_IP_PER_MINUTE: 100,
       WS_TRUSTED_PROXY_HOPS: 0,
-      WS_MAX_REPLAY_EVENTS: 1000,
+      WS_MAX_RECOVERY_BACKLOG: 1000,
       WS_MAX_CONCURRENT_DB_READS: 8,
       WS_MAX_DB_READ_WAITERS: 64,
       HTTP_MAX_CONCURRENT_BALL_HISTORY_READS: 4,
@@ -50,7 +50,7 @@ describe("parseEnv", () => {
   });
 
   it("coerces numeric strings and accepts explicit values", () => {
-    const env = parseEnv({ ...valid, PORT: "5000", BCRYPT_ROUNDS: "10", JWT_EXPIRES_IN: "15m", NODE_ENV: "production" });
+    const env = parseEnv({ ...valid, PORT: "5000", BCRYPT_ROUNDS: "10", JWT_EXPIRES_IN: "15m", NODE_ENV: "production", WS_ALLOWED_ORIGINS: "https://app.example.com" });
     expect(env).toMatchObject({ PORT: 5000, BCRYPT_ROUNDS: 10, JWT_EXPIRES_IN: "15m", NODE_ENV: "production" });
   });
 
@@ -136,7 +136,7 @@ describe("parseEnv: WebSocket limits", () => {
       WS_MAX_CONNECTIONS: "5000",
       WS_MAX_UNAUTHENTICATED: "500",
       WS_MAX_CONNECTIONS_PER_USER: "3",
-      WS_MAX_CONNECTIONS_PER_IP: "50",
+      WS_MAX_CONNECTIONS_PER_IP: "600",
       WS_MAX_UNAUTHENTICATED_PER_IP: "",
       WS_MAX_UPGRADES_PER_IP_PER_MINUTE: "120",
       WS_TRUSTED_PROXY_HOPS: "1",
@@ -145,8 +145,8 @@ describe("parseEnv: WebSocket limits", () => {
       WS_MAX_CONNECTIONS: 5000,
       WS_MAX_UNAUTHENTICATED: 500,
       WS_MAX_CONNECTIONS_PER_USER: 3,
-      WS_MAX_CONNECTIONS_PER_IP: 50,
-      WS_MAX_UNAUTHENTICATED_PER_IP: 10,
+      WS_MAX_CONNECTIONS_PER_IP: 600,
+      WS_MAX_UNAUTHENTICATED_PER_IP: 500,
       WS_MAX_UPGRADES_PER_IP_PER_MINUTE: 120,
       WS_TRUSTED_PROXY_HOPS: 1,
     });
@@ -187,9 +187,9 @@ describe("parseEnv: WebSocket limits", () => {
   });
 
   it.each<[string, Record<string, string>, string]>([
-    ["unauthenticated above the total", { WS_MAX_CONNECTIONS: "50", WS_MAX_UNAUTHENTICATED: "51", WS_MAX_CONNECTIONS_PER_IP: "20" }, "WS_MAX_UNAUTHENTICATED must not exceed WS_MAX_CONNECTIONS"],
-    ["per user above the total", { WS_MAX_CONNECTIONS: "50", WS_MAX_UNAUTHENTICATED: "50", WS_MAX_CONNECTIONS_PER_USER: "51" }, "WS_MAX_CONNECTIONS_PER_USER must not exceed WS_MAX_CONNECTIONS"],
-    ["per IP above the total", { WS_MAX_CONNECTIONS: "50", WS_MAX_UNAUTHENTICATED: "50", WS_MAX_CONNECTIONS_PER_IP: "51" }, "WS_MAX_CONNECTIONS_PER_IP must not exceed WS_MAX_CONNECTIONS"],
+    ["unauthenticated above the total", { WS_MAX_CONNECTIONS: "50", WS_MAX_UNAUTHENTICATED: "51", WS_MAX_CONNECTIONS_PER_IP: "20", WS_MAX_UNAUTHENTICATED_PER_IP: "10" }, "WS_MAX_UNAUTHENTICATED must not exceed WS_MAX_CONNECTIONS"],
+    ["per user above the total", { WS_MAX_CONNECTIONS: "50", WS_MAX_UNAUTHENTICATED: "50", WS_MAX_CONNECTIONS_PER_USER: "51", WS_MAX_CONNECTIONS_PER_IP: "20", WS_MAX_UNAUTHENTICATED_PER_IP: "10" }, "WS_MAX_CONNECTIONS_PER_USER must not exceed WS_MAX_CONNECTIONS"],
+    ["per IP above the total", { WS_MAX_CONNECTIONS: "50", WS_MAX_UNAUTHENTICATED: "50", WS_MAX_CONNECTIONS_PER_IP: "51", WS_MAX_UNAUTHENTICATED_PER_IP: "10" }, "WS_MAX_CONNECTIONS_PER_IP must not exceed WS_MAX_CONNECTIONS"],
     ["unauthenticated per IP above per IP", { WS_MAX_CONNECTIONS_PER_IP: "5", WS_MAX_UNAUTHENTICATED_PER_IP: "6" }, "WS_MAX_UNAUTHENTICATED_PER_IP must not exceed WS_MAX_CONNECTIONS_PER_IP"],
     ["unauthenticated per IP above unauthenticated", { WS_MAX_UNAUTHENTICATED: "5", WS_MAX_UNAUTHENTICATED_PER_IP: "6", WS_MAX_CONNECTIONS_PER_IP: "20" }, "WS_MAX_UNAUTHENTICATED_PER_IP must not exceed WS_MAX_UNAUTHENTICATED"],
   ])("rejects %s", (_label, overrides, issue) => {
@@ -216,43 +216,43 @@ describe("parseEnv: WebSocket limits", () => {
   });
 });
 
-describe("parseEnv: WebSocket replay limits", () => {
+describe("parseEnv: WebSocket recovery backlog and read admission", () => {
   it("defaults to the feed's own defaults", () => {
     const env = parseEnv(valid);
     expect({
-      maxReplayEvents: env.WS_MAX_REPLAY_EVENTS,
+      maxRecoveryBacklog: env.WS_MAX_RECOVERY_BACKLOG,
       maxConcurrentReads: env.WS_MAX_CONCURRENT_DB_READS,
       maxReadWaiters: env.WS_MAX_DB_READ_WAITERS,
     }).toEqual({
-      maxReplayEvents: DEFAULT_FEED_LIMITS.maxReplayEvents,
+      maxRecoveryBacklog: DEFAULT_FEED_LIMITS.maxRecoveryBacklog,
       maxConcurrentReads: DEFAULT_FEED_LIMITS.maxConcurrentReads,
       maxReadWaiters: DEFAULT_FEED_LIMITS.maxReadWaiters,
     });
   });
 
   it("accepts explicit values, the bounds, and 0 waiters", () => {
-    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "250", WS_MAX_CONCURRENT_DB_READS: "4", WS_MAX_DB_READ_WAITERS: "0" })).toMatchObject({
-      WS_MAX_REPLAY_EVENTS: 250,
+    expect(parseEnv({ ...valid, WS_MAX_RECOVERY_BACKLOG: "250", WS_MAX_CONCURRENT_DB_READS: "4", WS_MAX_DB_READ_WAITERS: "0" })).toMatchObject({
+      WS_MAX_RECOVERY_BACKLOG: 250,
       WS_MAX_CONCURRENT_DB_READS: 4,
       WS_MAX_DB_READ_WAITERS: 0,
     });
-    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "1", WS_MAX_CONCURRENT_DB_READS: "1" }).WS_MAX_REPLAY_EVENTS).toBe(1);
-    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "100000", WS_MAX_CONCURRENT_DB_READS: "1000", WS_MAX_DB_READ_WAITERS: "1000" }))
-      .toMatchObject({ WS_MAX_REPLAY_EVENTS: 100_000, WS_MAX_CONCURRENT_DB_READS: 1_000 });
+    expect(parseEnv({ ...valid, WS_MAX_RECOVERY_BACKLOG: "1", WS_MAX_CONCURRENT_DB_READS: "1" }).WS_MAX_RECOVERY_BACKLOG).toBe(1);
+    expect(parseEnv({ ...valid, WS_MAX_RECOVERY_BACKLOG: "100000", WS_MAX_CONCURRENT_DB_READS: "1000", WS_MAX_DB_READ_WAITERS: "1000" }))
+      .toMatchObject({ WS_MAX_RECOVERY_BACKLOG: 100_000, WS_MAX_CONCURRENT_DB_READS: 1_000 });
   });
 
   it("treats empty strings as unset", () => {
-    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "", WS_MAX_CONCURRENT_DB_READS: "", WS_MAX_DB_READ_WAITERS: "" })).toMatchObject({
-      WS_MAX_REPLAY_EVENTS: 1000,
+    expect(parseEnv({ ...valid, WS_MAX_RECOVERY_BACKLOG: "", WS_MAX_CONCURRENT_DB_READS: "", WS_MAX_DB_READ_WAITERS: "" })).toMatchObject({
+      WS_MAX_RECOVERY_BACKLOG: 1000,
       WS_MAX_CONCURRENT_DB_READS: 8,
       WS_MAX_DB_READ_WAITERS: 64,
     });
   });
 
   it.each([
-    ["WS_MAX_REPLAY_EVENTS", "0"],
-    ["WS_MAX_REPLAY_EVENTS", "100001"],
-    ["WS_MAX_REPLAY_EVENTS", "12.5"],
+    ["WS_MAX_RECOVERY_BACKLOG", "0"],
+    ["WS_MAX_RECOVERY_BACKLOG", "100001"],
+    ["WS_MAX_RECOVERY_BACKLOG", "12.5"],
     ["WS_MAX_CONCURRENT_DB_READS", "0"],
     ["WS_MAX_CONCURRENT_DB_READS", "1001"],
     ["WS_MAX_DB_READ_WAITERS", "-1"],
@@ -264,7 +264,7 @@ describe("parseEnv: WebSocket replay limits", () => {
     expect(issues[0]).toMatch(new RegExp(`^${key} must `));
   });
 
-  it("keeps a small WS_MAX_CONNECTIONS valid with the default replay limits", () => {
+  it("keeps a small WS_MAX_CONNECTIONS valid with the default read limits", () => {
     // Replay limits above the connection limit are unreachable, not invalid.
     expect(parseEnv({ ...valid, WS_MAX_CONNECTIONS: "10", WS_MAX_UNAUTHENTICATED: "10", WS_MAX_CONNECTIONS_PER_IP: "10", WS_MAX_UNAUTHENTICATED_PER_IP: "10", WS_MAX_CONNECTIONS_PER_USER: "5" }))
       .toMatchObject({ WS_MAX_CONNECTIONS: 10, WS_MAX_CONCURRENT_DB_READS: 8, WS_MAX_DB_READ_WAITERS: 64 });
@@ -273,17 +273,43 @@ describe("parseEnv: WebSocket replay limits", () => {
   it("never includes the received value in error messages", () => {
     let message = "";
     try {
-      parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "7777777", WS_MAX_DB_READ_WAITERS: "-31337" });
+      parseEnv({ ...valid, WS_MAX_RECOVERY_BACKLOG: "7777777", WS_MAX_DB_READ_WAITERS: "-31337" });
     } catch (error) {
       message = (error as Error).message;
     }
-    expect(message).toContain("WS_MAX_REPLAY_EVENTS");
+    expect(message).toContain("WS_MAX_RECOVERY_BACKLOG");
     expect(message).not.toContain("7777777");
     expect(message).not.toContain("31337");
   });
 });
 
-describe("parseEnv: HTTP ball history reads", () => {
+describe("parseEnv: public WebSocket defaults and origins", () => {
+  it("admits 50 simultaneous clients from one address by default", () => {
+    const env = parseEnv(valid);
+    expect(env.WS_MAX_CONNECTIONS_PER_IP).toBeGreaterThanOrEqual(50);
+    expect(env.WS_MAX_UNAUTHENTICATED_PER_IP).toBeGreaterThanOrEqual(50);
+    expect(env.WS_MAX_UNAUTHENTICATED).toBeGreaterThanOrEqual(50);
+    // 50 initial upgrades plus 10 reconnects within a minute.
+    expect(env.WS_MAX_UPGRADES_PER_IP_PER_MINUTE).toBeGreaterThanOrEqual(60);
+    expect(env.WS_MAX_CONCURRENT_DB_READS + env.WS_MAX_DB_READ_WAITERS).toBeGreaterThanOrEqual(50); // 50 simultaneous snapshots
+  });
+
+  it("requires WS_ALLOWED_ORIGINS in production", () => {
+    expect(issuesFor({ ...valid, NODE_ENV: "production" })).toEqual(["WS_ALLOWED_ORIGINS is required in production"]);
+    expect(parseEnv({ ...valid, NODE_ENV: "production", WS_ALLOWED_ORIGINS: "https://app.example.com" }).WS_ALLOWED_ORIGINS).toEqual([
+      "https://app.example.com",
+    ]);
+  });
+
+  it("does not require WS_ALLOWED_ORIGINS outside production", () => {
+    expect(parseEnv({ ...valid, NODE_ENV: "development" }).WS_ALLOWED_ORIGINS).toBeUndefined();
+    expect(parseEnv({ ...valid, NODE_ENV: "test" }).WS_ALLOWED_ORIGINS).toBeUndefined();
+  });
+
+  it("no longer reads the removed WS_MAX_REPLAY_EVENTS (every reconnect is replayed in full)", () => {
+    expect(parseEnv({ ...valid, WS_MAX_REPLAY_EVENTS: "10" })).not.toHaveProperty("WS_MAX_REPLAY_EVENTS");
+  });
+
   it("bounds HTTP_MAX_CONCURRENT_BALL_HISTORY_READS to 1..100", () => {
     expect(parseEnv({ ...valid, HTTP_MAX_CONCURRENT_BALL_HISTORY_READS: "12" }).HTTP_MAX_CONCURRENT_BALL_HISTORY_READS).toBe(12);
     for (const value of ["0", "101", "2.5"]) {

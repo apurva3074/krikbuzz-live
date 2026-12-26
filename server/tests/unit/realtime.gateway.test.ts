@@ -12,6 +12,7 @@ import {
   CLOSE_CODES,
   type Gateway,
   type GatewayLimits,
+  isLocalhostOrigin,
   parseConnectParams,
 } from "../../src/modules/realtime/realtime.gateway.js";
 import { type ConnectionLimiter, createConnectionLimiter } from "../../src/modules/realtime/realtime.limits.js";
@@ -19,7 +20,8 @@ import { INT4_MAX } from "../../src/modules/simulator/simulator.innings.js";
 
 /**
  * The gateway with a real HTTP server and real ws clients on localhost, but a
- * fake feed manager and a fake authenticator (no database).
+ * fake feed manager and a fake authenticator (no database). Connections are
+ * anonymous unless a test sends the optional auth message.
  */
 const user = (role: "FAN" | "ADMIN") => ({ id: randomUUID(), name: "U", email: "u@example.com", role });
 
@@ -71,6 +73,7 @@ async function startGateway(
   options: {
     limits?: Partial<GatewayLimits>;
     allowedOrigins?: string[];
+    allowLocalhostOrigins?: boolean;
     authenticate?: AuthenticateFn;
     upgradeGate?: () => Promise<void>;
     trustedProxyHops?: number;
@@ -92,6 +95,7 @@ async function startGateway(
     isLiveAvailable: () => live.available,
     isOverloaded: options.isOverloaded,
     allowedOrigins: options.allowedOrigins,
+    allowLocalhostOrigins: options.allowLocalhostOrigins,
     authenticate: options.authenticate ?? fakeAuthenticate,
     upgradeGate: options.upgradeGate,
     limits: { authTimeoutMs: 500, heartbeatIntervalMs: 10_000, closeHandshakeTimeoutMs: 1_000, ...options.limits },
@@ -150,15 +154,25 @@ async function waitUntil(predicate: () => boolean, what: string, timeoutMs = 5_0
   }
 }
 
-/** Connects and authenticates; resolves with the client and its subscription. */
-async function authenticated(h: Harness, query = "?matchId=demo", token = "fan") {
-  const ws = connect(h.url(query));
+const auth = (token: string) => JSON.stringify({ type: "auth", token });
+
+/** Connects anonymously (no token, no message): the query alone subscribes. */
+async function subscribed(h: Harness, query = "?matchId=demo", options: WebSocket.ClientOptions = {}) {
+  const before = h.feeds.subscriptions.length;
+  const ws = connect(h.url(query), options);
   const received = messages(ws);
   await opened(ws);
-  const before = h.feeds.subscriptions.length;
-  ws.send(JSON.stringify({ type: "auth", token }));
   await waitUntil(() => h.feeds.subscriptions.length === before + 1, "the subscription");
   return { ws, received, subscription: h.feeds.subscriptions.at(-1)! };
+}
+
+/** Subscribes, then sends an optional token and waits until it is verified. */
+async function authenticated(h: Harness, query = "?matchId=demo", token = "fan") {
+  const result = await subscribed(h, query);
+  const before = h.gateway.stats().authenticated;
+  result.ws.send(auth(token));
+  await waitUntil(() => h.gateway.stats().authenticated === before + 1, "the token to be verified");
+  return result;
 }
 
 afterEach(async () => {
@@ -196,13 +210,30 @@ describe("parseConnectParams", () => {
   });
 });
 
+describe("isLocalhostOrigin", () => {
+  it.each(["http://localhost:5173", "http://localhost", "https://localhost:8443", "http://127.0.0.1:3000", "http://[::1]:8080"])(
+    "accepts %s",
+    (origin) => expect(isLocalhostOrigin(origin)).toBe(true),
+  );
+  it.each([
+    "http://localhost.evil.com",
+    "http://evil.localhost.com",
+    "http://127.0.0.2",
+    "ws://localhost:5173",
+    "http://localhost:5173/path",
+    "null",
+    "localhost:5173",
+    "",
+  ])("rejects %s", (origin) => expect(isLocalhostOrigin(origin)).toBe(false));
+});
+
 describe("HTTP upgrade", () => {
-  it("upgrades a valid /ws request without authenticating or subscribing yet", async () => {
+  it("upgrades a valid /ws request and subscribes at once, anonymously, from the query alone", async () => {
     const h = await startGateway();
-    const ws = connect(h.url("?matchId=demo&token=fan"));
-    await opened(ws);
-    expect(h.gateway.stats()).toMatchObject({ connections: 1, unauthenticated: 1, subscribed: 0 });
-    expect(h.feeds.subscriptions).toEqual([]); // a token in the query is ignored
+    const { subscription } = await subscribed(h, "?matchId=demo&token=fan");
+    expect(subscription.params).toMatchObject({ matchId: "demo", since: null });
+    // A token in the query is ignored: the connection stays anonymous.
+    expect(h.gateway.stats()).toMatchObject({ connections: 1, unauthenticated: 1, authenticated: 0, subscribed: 1 });
   });
 
   it.each([
@@ -222,8 +253,32 @@ describe("HTTP upgrade", () => {
   it("checks Origin against the allow-list when configured", async () => {
     const h = await startGateway({ allowedOrigins: ["https://app.example.com"] });
     expect(await refusedWith(connect(h.url("?matchId=demo"), { origin: "https://evil.example.com" }))).toBe(403);
+    expect(await refusedWith(connect(h.url("?matchId=demo"), { origin: "https://app.example.com.evil.com" }))).toBe(403);
     await opened(connect(h.url("?matchId=demo"), { origin: "https://app.example.com" }));
     await opened(connect(h.url("?matchId=demo"))); // non-browser client: no Origin
+  });
+
+  it("allows a request without an Origin header even when no origin is configured", async () => {
+    const h = await startGateway();
+    await subscribed(h);
+  });
+
+  it("accepts no browser origin at all when none is configured and localhost is not allowed (production)", async () => {
+    const h = await startGateway();
+    for (const origin of ["https://app.example.com", "http://localhost:5173", "null"]) {
+      expect(await refusedWith(connect(h.url("?matchId=demo"), { origin }))).toBe(403);
+    }
+    expect(h.gateway.stats().connections).toBe(0);
+  });
+
+  it("accepts localhost origins only when allowed (development), besides the configured ones", async () => {
+    const h = await startGateway({ allowLocalhostOrigins: true, allowedOrigins: ["https://app.example.com"] });
+    for (const origin of ["http://localhost:5173", "http://127.0.0.1:3000", "http://[::1]:8080", "https://localhost", "https://app.example.com"]) {
+      await opened(connect(h.url("?matchId=demo"), { origin }));
+    }
+    for (const origin of ["http://localhost.evil.com", "http://evil.com", "http://192.168.1.10:5173"]) {
+      expect(await refusedWith(connect(h.url("?matchId=demo"), { origin }))).toBe(403);
+    }
   });
 
   it("refuses with 503 while live notifications are unavailable", async () => {
@@ -253,65 +308,72 @@ describe("HTTP upgrade", () => {
   });
 });
 
-describe("authentication", () => {
-  it("subscribes a FAN with since = null for a fresh connection", async () => {
+describe("anonymous access and optional tokens", () => {
+  it("subscribes an anonymous fresh connection with since = null", async () => {
     const h = await startGateway();
-    const { subscription } = await authenticated(h);
+    const { subscription } = await subscribed(h);
     expect(subscription.params).toMatchObject({ matchId: "demo", since: null });
-    expect(h.gateway.stats()).toMatchObject({ connections: 1, unauthenticated: 0, subscribed: 1 });
+    expect(h.gateway.stats()).toMatchObject({ connections: 1, unauthenticated: 1, authenticated: 0, subscribed: 1 });
   });
 
-  it("subscribes a reconnect with the supplied cursor", async () => {
+  it("subscribes an anonymous reconnect with the supplied cursor", async () => {
     const h = await startGateway();
-    const { subscription } = await authenticated(h, "?matchId=demo&since=160");
+    const { subscription } = await subscribed(h, "?matchId=demo&since=160");
     expect(subscription.params).toMatchObject({ matchId: "demo", since: 160 });
   });
 
-  it.each<[string, (ws: WebSocket) => void, number]>([
-    ["an invalid or expired token", (ws) => ws.send(JSON.stringify({ type: "auth", token: "expired" })), CLOSE_CODES.UNAUTHENTICATED],
-    ["an ADMIN", (ws) => ws.send(JSON.stringify({ type: "auth", token: "admin" })), CLOSE_CODES.FORBIDDEN],
-    ["malformed JSON", (ws) => ws.send("{not json"), CLOSE_CODES.BAD_MESSAGE],
-    ["a binary first message", (ws) => ws.send(Buffer.from(JSON.stringify({ type: "auth", token: "fan" }))), CLOSE_CODES.BAD_MESSAGE],
-    ["an unexpected first message", (ws) => ws.send(JSON.stringify({ type: "hello" })), CLOSE_CODES.BAD_MESSAGE],
-    ["an auth message with extra fields", (ws) => ws.send(JSON.stringify({ type: "auth", token: "fan", role: "ADMIN" })), CLOSE_CODES.BAD_MESSAGE],
-    ["an empty token", (ws) => ws.send(JSON.stringify({ type: "auth", token: "" })), CLOSE_CODES.BAD_MESSAGE],
-    ["an authentication backend failure", (ws) => ws.send(JSON.stringify({ type: "auth", token: "db-down" })), CLOSE_CODES.INTERNAL_ERROR],
-  ])("closes on %s without subscribing", async (_label, act, code) => {
+  it("never closes an anonymous client that sends nothing", async () => {
+    const h = await startGateway({ limits: { authTimeoutMs: 100 } });
+    const { ws } = await subscribed(h);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(ws.readyState).toBe(WebSocket.OPEN);
+    expect(h.gateway.stats().subscribed).toBe(1);
+  });
+
+  it.each(["fan", "admin"])("accepts a valid %s token without changing the subscription", async (token) => {
     const h = await startGateway();
-    const ws = connect(h.url("?matchId=demo"));
-    await opened(ws);
+    const { ws, subscription } = await authenticated(h, "?matchId=demo", token);
+    expect(ws.readyState).toBe(WebSocket.OPEN);
+    expect(h.feeds.subscriptions).toHaveLength(1); // the same subscription, not a new one
+    expect(subscription.unsubscribe).not.toHaveBeenCalled();
+    expect(h.gateway.stats()).toMatchObject({ connections: 1, unauthenticated: 0, authenticated: 1, subscribed: 1 });
+  });
+
+  it.each<[string, (ws: WebSocket) => void, number]>([
+    ["an invalid or expired token", (ws) => ws.send(auth("expired")), CLOSE_CODES.UNAUTHENTICATED],
+    ["malformed JSON", (ws) => ws.send("{not json"), CLOSE_CODES.BAD_MESSAGE],
+    ["a binary message", (ws) => ws.send(Buffer.from(auth("fan"))), CLOSE_CODES.BAD_MESSAGE],
+    ["an unexpected message", (ws) => ws.send(JSON.stringify({ type: "hello" })), CLOSE_CODES.BAD_MESSAGE],
+    ["a subscription message (none is needed)", (ws) => ws.send(JSON.stringify({ type: "subscribe", matchId: "demo" })), CLOSE_CODES.BAD_MESSAGE],
+    ["an auth message with extra fields", (ws) => ws.send(JSON.stringify({ type: "auth", token: "fan", role: "ADMIN" })), CLOSE_CODES.BAD_MESSAGE],
+    ["an empty token", (ws) => ws.send(auth("")), CLOSE_CODES.BAD_MESSAGE],
+    ["an authentication backend failure", (ws) => ws.send(auth("db-down")), CLOSE_CODES.INTERNAL_ERROR],
+  ])("closes on %s and ends the subscription", async (_label, act, code) => {
+    const h = await startGateway();
+    const { ws, subscription } = await subscribed(h);
     const done = closed(ws);
     act(ws);
     expect((await done).code).toBe(code);
-    expect(h.feeds.subscriptions).toEqual([]);
     await waitUntil(() => h.gateway.stats().connections === 0, "cleanup");
+    expect(subscription.unsubscribe).toHaveBeenCalledTimes(1);
   });
 
-  it("closes with 4408 when no authentication arrives in time, without subscribing", async () => {
+  it("times out a token whose verification takes too long", async () => {
     const h = await startGateway({ limits: { authTimeoutMs: 200 } });
-    const ws = connect(h.url("?matchId=demo"));
-    await opened(ws);
-    expect(h.feeds.subscriptions).toEqual([]); // nothing before authentication
-    expect((await closed(ws)).code).toBe(CLOSE_CODES.AUTH_TIMEOUT);
-    expect(h.feeds.subscriptions).toEqual([]);
-  });
-
-  it("times out an authentication whose verification takes too long", async () => {
-    const h = await startGateway({ limits: { authTimeoutMs: 200 } });
-    const ws = connect(h.url("?matchId=demo"));
-    await opened(ws);
+    const { ws, subscription } = await subscribed(h);
     const done = closed(ws);
-    ws.send(JSON.stringify({ type: "auth", token: "slow" }));
+    ws.send(auth("slow"));
     expect((await done).code).toBe(CLOSE_CODES.AUTH_TIMEOUT);
     await new Promise((resolve) => setTimeout(resolve, 400)); // the slow check finishes afterwards
-    expect(h.feeds.subscriptions).toEqual([]);
+    expect(subscription.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(h.gateway.stats().authenticated).toBe(0);
   });
 
-  it("accepts exactly one authentication message", async () => {
+  it("accepts exactly one auth message", async () => {
     const h = await startGateway();
     const { ws, subscription } = await authenticated(h);
     const done = closed(ws);
-    ws.send(JSON.stringify({ type: "auth", token: "fan" }));
+    ws.send(auth("fan"));
     expect((await done).code).toBe(CLOSE_CODES.BAD_MESSAGE);
     expect(h.feeds.subscriptions).toHaveLength(1);
     await waitUntil(() => subscription.unsubscribe.mock.calls.length === 1, "unsubscribe");
@@ -321,7 +383,7 @@ describe("authentication", () => {
 describe("feed transport", () => {
   it("delivers what the feed sends, in order, unchanged", async () => {
     const h = await startGateway();
-    const { received, subscription } = await authenticated(h);
+    const { received, subscription } = await subscribed(h);
     const sink = subscription.params.sink;
     await sink.send(JSON.stringify({ type: "ready", lastSeq: 3 }));
     await sink.send(JSON.stringify({ type: "ball", seq: 4 }));
@@ -339,7 +401,7 @@ describe("feed transport", () => {
     ["shutdown", CLOSE_CODES.GOING_AWAY],
   ] as const)("maps the feed's %s to close code %i", async (reason, code) => {
     const h = await startGateway();
-    const { ws, subscription } = await authenticated(h);
+    const { ws, subscription } = await subscribed(h);
     const done = closed(ws);
     subscription.params.sink.close(reason);
     expect((await done).code).toBe(code);
@@ -349,7 +411,7 @@ describe("feed transport", () => {
 
   it("rejects sends on a connection that is closing or closed", async () => {
     const h = await startGateway();
-    const { ws, subscription } = await authenticated(h);
+    const { ws, subscription } = await subscribed(h);
     ws.close();
     await waitUntil(() => h.gateway.stats().connections === 0, "cleanup");
     await expect(subscription.params.sink.send("{}")).rejects.toThrow();
@@ -368,7 +430,7 @@ describe("lifecycle", () => {
 
   it("pings at the heartbeat interval and keeps a responsive client", async () => {
     const h = await startGateway({ limits: { heartbeatIntervalMs: 100 } });
-    const { ws } = await authenticated(h);
+    const { ws } = await subscribed(h);
     let pings = 0;
     ws.on("ping", () => {
       pings += 1;
@@ -380,10 +442,7 @@ describe("lifecycle", () => {
 
   it("terminates a client that does not answer pings", async () => {
     const h = await startGateway({ limits: { heartbeatIntervalMs: 100 } });
-    const ws = connect(h.url("?matchId=demo"), { autoPong: false });
-    await opened(ws);
-    ws.send(JSON.stringify({ type: "auth", token: "fan" }));
-    await waitUntil(() => h.feeds.subscriptions.length === 1, "the subscription");
+    const { ws } = await subscribed(h, "?matchId=demo", { autoPong: false });
     expect((await closed(ws)).code).toBe(1006); // terminated, no close frame
     await waitUntil(() => h.gateway.stats().connections === 0, "cleanup");
     expect(h.feeds.subscriptions[0]!.unsubscribe).toHaveBeenCalledTimes(1);
@@ -391,24 +450,23 @@ describe("lifecycle", () => {
 
   it("enforces the total connection limit", async () => {
     const h = await startGateway({ limits: { maxConnections: 2, maxUnauthenticated: 10 } });
-    await authenticated(h);
-    await authenticated(h);
+    await subscribed(h);
+    await subscribed(h);
     expect(await refusedWith(connect(h.url("?matchId=demo")))).toBe(503);
   });
 
-  it("enforces the unauthenticated connection limit, freeing a slot once a client authenticates", async () => {
+  it("enforces the anonymous connection limit, freeing a slot once a client's optional token is verified", async () => {
     const h = await startGateway({ limits: { maxConnections: 10, maxUnauthenticated: 1 } });
-    const first = connect(h.url("?matchId=demo"));
-    await opened(first);
+    const first = await subscribed(h);
     expect(await refusedWith(connect(h.url("?matchId=demo")))).toBe(503);
-    first.send(JSON.stringify({ type: "auth", token: "fan" }));
-    await waitUntil(() => h.gateway.stats().unauthenticated === 0, "the first to authenticate");
+    first.ws.send(auth("fan"));
+    await waitUntil(() => h.gateway.stats().authenticated === 1, "the first to authenticate");
     await opened(connect(h.url("?matchId=demo")));
   });
 
   it("closes a client whose transport buffer exceeds the limit, with 1013", async () => {
     const h = await startGateway({ limits: { maxBufferedBytes: 64 * 1024 } });
-    const { ws, subscription } = await authenticated(h);
+    const { ws, subscription } = await subscribed(h);
     const socket = (ws as unknown as { _socket: { pause(): void; resume(): void } })._socket;
     socket.pause(); // the client stops reading
     const done = closed(ws);
@@ -434,7 +492,7 @@ describe("lifecycle", () => {
 
   it("cleans up after a socket error (a protocol violation by the client)", async () => {
     const h = await startGateway();
-    const { ws, subscription } = await authenticated(h);
+    const { ws, subscription } = await subscribed(h);
     const socket = (ws as unknown as { _socket: { write(data: Buffer): void } })._socket;
     socket.write(Buffer.from([0x81, 0x02, 0x68, 0x69])); // an unmasked text frame: invalid from a client
     await waitUntil(() => h.gateway.stats().connections === 0, "cleanup");
@@ -444,25 +502,25 @@ describe("lifecycle", () => {
 
   it("unsubscribes exactly once when the client disconnects", async () => {
     const h = await startGateway();
-    const { ws, subscription } = await authenticated(h);
+    const { ws, subscription } = await subscribed(h);
     ws.close();
     await waitUntil(() => h.gateway.stats().connections === 0, "cleanup");
     expect(subscription.unsubscribe).toHaveBeenCalledTimes(1);
-    expect(h.gateway.stats()).toEqual({ connections: 0, pendingUpgrades: 0, unauthenticated: 0, subscribed: 0, timers: 0 });
+    expect(h.gateway.stats()).toEqual({ connections: 0, pendingUpgrades: 0, unauthenticated: 0, authenticated: 0, subscribed: 0, timers: 0 });
   });
 
   it("shuts down: refuses new upgrades, closes every client with 1001, and leaves no timers", async () => {
     const h = await startGateway({ limits: { heartbeatIntervalMs: 100 } });
     const a = await authenticated(h);
-    const b = connect(h.url("?matchId=demo")); // still unauthenticated
-    await opened(b);
-    const closes = [closed(a.ws), closed(b)];
+    const b = await subscribed(h); // anonymous
+    const closes = [closed(a.ws), closed(b.ws)];
     const shutdown = h.gateway.close();
     expect(await refusedWith(connect(h.url("?matchId=demo")))).toBe(503);
     await shutdown;
     expect((await Promise.all(closes)).map((c) => c.code)).toEqual([CLOSE_CODES.GOING_AWAY, CLOSE_CODES.GOING_AWAY]);
     expect(a.subscription.unsubscribe).toHaveBeenCalledTimes(1);
-    expect(h.gateway.stats()).toEqual({ connections: 0, pendingUpgrades: 0, unauthenticated: 0, subscribed: 0, timers: 0 });
+    expect(b.subscription.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(h.gateway.stats()).toEqual({ connections: 0, pendingUpgrades: 0, unauthenticated: 0, authenticated: 0, subscribed: 0, timers: 0 });
     await h.gateway.close(); // idempotent
   });
 });
@@ -495,13 +553,13 @@ describe("shutdown with an upgrade in progress", () => {
     await waitUntil(() => h.gateway.stats().pendingUpgrades === 1 && held.count() === 1, "the upgrade to be pending");
 
     await h.gateway.close(); // completes without waiting for the held upgrade
-    expect(h.gateway.stats()).toEqual({ connections: 0, pendingUpgrades: 0, unauthenticated: 0, subscribed: 0, timers: 0 });
+    expect(h.gateway.stats()).toEqual({ connections: 0, pendingUpgrades: 0, unauthenticated: 0, authenticated: 0, subscribed: 0, timers: 0 });
     await waitUntil(() => client.ended, "the pending client to be disconnected");
 
     held.releaseAll(); // the held upgrade resumes after shutdown
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(client.opened).toBe(false);
-    expect(h.gateway.stats()).toEqual({ connections: 0, pendingUpgrades: 0, unauthenticated: 0, subscribed: 0, timers: 0 });
+    expect(h.gateway.stats()).toEqual({ connections: 0, pendingUpgrades: 0, unauthenticated: 0, authenticated: 0, subscribed: 0, timers: 0 });
   });
 
   it("does not finish shutting down before a pending upgrade released mid-shutdown is settled", async () => {
@@ -515,14 +573,14 @@ describe("shutdown with an upgrade in progress", () => {
     await shutdown;
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(client.opened).toBe(false);
-    expect(h.gateway.stats()).toEqual({ connections: 0, pendingUpgrades: 0, unauthenticated: 0, subscribed: 0, timers: 0 });
+    expect(h.gateway.stats()).toEqual({ connections: 0, pendingUpgrades: 0, unauthenticated: 0, authenticated: 0, subscribed: 0, timers: 0 });
   });
 
   it("closes established clients with 1001 while destroying pending upgrades", async () => {
     const held = heldGate();
     let holdNext = false;
     const h = await startGateway({ upgradeGate: () => (holdNext ? held.gate() : Promise.resolve()) });
-    const established = await authenticated(h);
+    const established = await subscribed(h);
     holdNext = true;
     const client = pendingClient(h.url("?matchId=demo"));
     await waitUntil(() => h.gateway.stats().pendingUpgrades === 1, "the second upgrade to be pending");
@@ -535,7 +593,7 @@ describe("shutdown with an upgrade in progress", () => {
     held.releaseAll();
     await waitUntil(() => client.ended, "the pending client to be disconnected");
     expect(client.opened).toBe(false);
-    expect(h.gateway.stats()).toEqual({ connections: 0, pendingUpgrades: 0, unauthenticated: 0, subscribed: 0, timers: 0 });
+    expect(h.gateway.stats()).toEqual({ connections: 0, pendingUpgrades: 0, unauthenticated: 0, authenticated: 0, subscribed: 0, timers: 0 });
     await h.gateway.close(); // still idempotent
   });
 
@@ -582,21 +640,20 @@ const limiterIsEmpty = (limiter: ConnectionLimiter) => {
 describe("per-address connection limits", () => {
   it("refuses with 429 once an address has its maximum of connections, until one closes", async () => {
     const h = await startGateway({ limits: { maxConnectionsPerIp: 2, maxUnauthenticatedPerIp: 2 } });
-    const first = await authenticated(h);
-    await authenticated(h);
+    const first = await subscribed(h);
+    await subscribed(h);
     expect(await refusedWith(connect(h.url("?matchId=demo")))).toBe(429);
     first.ws.close();
     await waitUntil(() => h.gateway.stats().connections === 1, "cleanup");
     await opened(connect(h.url("?matchId=demo")));
   });
 
-  it("refuses with 429 once an address has its maximum of unauthenticated connections, until one authenticates", async () => {
+  it("refuses with 429 once an address has its maximum of anonymous connections, until one's token is verified", async () => {
     const h = await startGateway({ limits: { maxConnectionsPerIp: 5, maxUnauthenticatedPerIp: 1 } });
-    const first = connect(h.url("?matchId=demo"));
-    await opened(first);
+    const first = await subscribed(h);
     expect(await refusedWith(connect(h.url("?matchId=demo")))).toBe(429);
-    first.send(JSON.stringify({ type: "auth", token: "fan" }));
-    await waitUntil(() => h.feeds.subscriptions.length === 1, "the first to authenticate");
+    first.ws.send(auth("fan"));
+    await waitUntil(() => h.gateway.stats().authenticated === 1, "the first to authenticate");
     await opened(connect(h.url("?matchId=demo")));
   });
 
@@ -711,12 +768,11 @@ describe("client address and proxy trust", () => {
 describe("per-address slots are released on every exit path", () => {
   it.each<[string, (ws: WebSocket) => void]>([
     ["the client closing", (ws) => ws.close()],
-    ["an invalid token (4401)", (ws) => ws.send(JSON.stringify({ type: "auth", token: "expired" }))],
-    ["an ADMIN (4403)", (ws) => ws.send(JSON.stringify({ type: "auth", token: "admin" }))],
+    ["an invalid token (4401)", (ws) => ws.send(auth("expired"))],
     ["a malformed message (4400)", (ws) => ws.send("{not json")],
     ["an authentication backend failure (1011)", (ws) => ws.send(JSON.stringify({ type: "auth", token: "db-down" }))],
     ["the client vanishing", (ws) => ws.terminate()],
-  ])("before authentication: %s", async (_label, act) => {
+  ])("anonymous: %s", async (_label, act) => {
     const limiter = observedLimiter();
     const h = await startGateway({ limiter });
     const ws = connect(h.url("?matchId=demo"));
@@ -732,7 +788,7 @@ describe("per-address slots are released on every exit path", () => {
     ["a second auth message (4400)", (ws) => ws.send(JSON.stringify({ type: "auth", token: "fan" }))],
     ["the feed ending the subscription", (_ws, h) => h.feeds.subscriptions[0]!.params.sink.close("slow_consumer")],
     ["a socket error", (ws) => (ws as unknown as { _socket: { write(data: Buffer): void } })._socket.write(Buffer.from([0x81, 0x02, 0x68, 0x69]))],
-  ])("after authentication: %s", async (_label, act) => {
+  ])("with a verified token: %s", async (_label, act) => {
     const limiter = observedLimiter();
     const h = await startGateway({ limiter });
     const { ws } = await authenticated(h);
@@ -741,11 +797,11 @@ describe("per-address slots are released on every exit path", () => {
     await waitUntil(() => h.gateway.stats().connections === 0 && limiterIsEmpty(limiter), "cleanup");
   });
 
-  it("the authentication timeout", async () => {
+  it("the token verification timeout", async () => {
     const limiter = observedLimiter();
     const h = await startGateway({ limiter, limits: { authTimeoutMs: 100 } });
-    const ws = connect(h.url("?matchId=demo"));
-    await opened(ws);
+    const { ws } = await subscribed(h);
+    ws.send(auth("slow"));
     expect((await closed(ws)).code).toBe(CLOSE_CODES.AUTH_TIMEOUT);
     await waitUntil(() => limiterIsEmpty(limiter), "cleanup");
   });
@@ -761,9 +817,7 @@ describe("per-address slots are released on every exit path", () => {
   it("a missed heartbeat", async () => {
     const limiter = observedLimiter();
     const h = await startGateway({ limiter, limits: { heartbeatIntervalMs: 100 } });
-    const ws = connect(h.url("?matchId=demo"), { autoPong: false });
-    await opened(ws);
-    ws.send(JSON.stringify({ type: "auth", token: "fan" }));
+    const { ws } = await subscribed(h, "?matchId=demo", { autoPong: false });
     expect((await closed(ws)).code).toBe(1006);
     await waitUntil(() => limiterIsEmpty(limiter), "cleanup");
   });
@@ -872,26 +926,27 @@ describe("per-user connection limit", () => {
     return { user: { id: token.slice(5), name: "U", email: "u@example.com", role: "FAN" }, expiresAt: new Date(Date.now() + 3_600_000) };
   };
 
-  /** Opens and authenticates; resolves once the outcome is known. */
+  /** Subscribes anonymously, sends `token`, and resolves once it is verified or the connection closes. */
   async function attempt(h: Harness, token: string) {
-    const ws = connect(h.url("?matchId=demo"));
-    await opened(ws);
-    const before = h.feeds.subscriptions.length;
+    const { ws } = await subscribed(h);
+    const before = h.gateway.stats().authenticated;
     const done = closed(ws);
-    ws.send(JSON.stringify({ type: "auth", token }));
+    ws.send(auth(token));
     let closedWith: { code: number; reason: string } | undefined;
     void done.then((c) => (closedWith = c));
-    await waitUntil(() => closedWith !== undefined || h.feeds.subscriptions.length > before, "an outcome");
-    return { ws, outcome: closedWith === undefined ? { subscribed: true } : { closed: closedWith } };
+    await waitUntil(() => closedWith !== undefined || h.gateway.stats().authenticated > before, "an outcome");
+    return { ws, outcome: closedWith === undefined ? { authenticated: true } : { closed: closedWith } };
   }
 
-  it("closes a user's connection beyond the default of 5 with 4429, without subscribing", async () => {
+  it("closes a user's connection beyond the default of 5 with 4429; anonymous connections are never counted", async () => {
     const h = await startGateway({ authenticate: asUser });
-    for (let i = 0; i < 5; i += 1) expect((await attempt(h, "user:u1")).outcome).toEqual({ subscribed: true });
+    for (let i = 0; i < 5; i += 1) expect((await attempt(h, "user:u1")).outcome).toEqual({ authenticated: true });
     const sixth = await attempt(h, "user:u1");
     expect(sixth.outcome).toEqual({ closed: { code: CLOSE_CODES.TOO_MANY_CONNECTIONS, reason: "too many connections" } });
-    expect(h.feeds.subscriptions).toHaveLength(5);
-    expect((await attempt(h, "user:u2")).outcome).toEqual({ subscribed: true }); // other users are unaffected
+    await waitUntil(() => h.gateway.stats().connections === 5, "the refused connection's cleanup");
+    expect(h.gateway.stats().authenticated).toBe(5);
+    for (let i = 0; i < 3; i += 1) await subscribed(h); // anonymous connections are not limited per user
+    expect((await attempt(h, "user:u2")).outcome).toEqual({ authenticated: true }); // other users are unaffected
   });
 
   it("frees the user's slot once one of the connections closes", async () => {
@@ -900,7 +955,7 @@ describe("per-user connection limit", () => {
     expect((await attempt(h, "user:u1")).outcome).toMatchObject({ closed: { code: CLOSE_CODES.TOO_MANY_CONNECTIONS } });
     first.ws.close();
     await waitUntil(() => h.gateway.stats().connections === 0, "cleanup");
-    expect((await attempt(h, "user:u1")).outcome).toEqual({ subscribed: true });
+    expect((await attempt(h, "user:u1")).outcome).toEqual({ authenticated: true });
   });
 
   it("lets exactly one of two concurrent authentications take the last slot", async () => {
@@ -910,15 +965,14 @@ describe("per-user connection limit", () => {
       return asUser("user:u1");
     };
     const h = await startGateway({ authenticate: gated, limits: { maxConnectionsPerUser: 2 } });
-    expect((await attempt(h, "fast")).outcome).toEqual({ subscribed: true }); // one slot left
+    expect((await attempt(h, "fast")).outcome).toEqual({ authenticated: true }); // one slot left
 
-    const racers = [connect(h.url("?matchId=demo")), connect(h.url("?matchId=demo"))];
-    await Promise.all(racers.map(opened));
+    const racers = [(await subscribed(h)).ws, (await subscribed(h)).ws];
     const outcomes = racers.map((ws) => closed(ws));
-    for (const ws of racers) ws.send(JSON.stringify({ type: "auth", token: "gated" }));
+    for (const ws of racers) ws.send(auth("gated"));
     await waitUntil(() => release.length === 2, "both verifications to be in flight");
     release.splice(0).forEach((resolve) => resolve()); // both resolve in the same turn
-    await waitUntil(() => h.feeds.subscriptions.length === 2 && h.gateway.stats().connections === 2, "the race to settle");
+    await waitUntil(() => h.gateway.stats().authenticated === 2 && h.gateway.stats().connections === 2, "the race to settle");
     const first = await Promise.race(outcomes);
     expect(first.code).toBe(CLOSE_CODES.TOO_MANY_CONNECTIONS);
     expect(h.gateway.stats().subscribed).toBe(2);
@@ -930,11 +984,11 @@ describe("per-user connection limit", () => {
       const ws = forwarded(h, forwardedFor);
       await opened(ws);
       const done = closed(ws);
-      ws.send(JSON.stringify({ type: "auth", token: "user:u1" }));
+      ws.send(auth("user:u1"));
       return done;
     };
     void send("203.0.113.1");
-    await waitUntil(() => h.feeds.subscriptions.length === 1, "the first subscription");
+    await waitUntil(() => h.gateway.stats().authenticated === 1, "the first verified token");
     expect((await send("198.51.100.1")).code).toBe(CLOSE_CODES.TOO_MANY_CONNECTIONS);
   });
 
@@ -945,22 +999,27 @@ describe("per-user connection limit", () => {
     };
     const limiter = createConnectionLimiter({ ...LIMITER_DEFAULTS, maxConnectionsPerUser: 1 });
     const h = await startGateway({ authenticate: slow, limiter, limits: { authTimeoutMs: 100 } });
-    const ws = connect(h.url("?matchId=demo"));
-    await opened(ws);
+    const { ws } = await subscribed(h);
     const done = closed(ws);
-    ws.send(JSON.stringify({ type: "auth", token: "slow-u1" }));
+    ws.send(auth("slow-u1"));
     expect((await done).code).toBe(CLOSE_CODES.AUTH_TIMEOUT);
     await new Promise((resolve) => setTimeout(resolve, 400)); // the verification finishes afterwards
     expect(limiter.stats().users).toBe(0);
-    expect((await attempt(h, "fast")).outcome).toEqual({ subscribed: true });
+    expect((await attempt(h, "fast")).outcome).toEqual({ authenticated: true });
   });
 
-  it("does not count rejected users (4401, 4403) against any user", async () => {
+  it("does not count a rejected token (4401) against any user", async () => {
     const limiter = createConnectionLimiter({ ...LIMITER_DEFAULTS, maxConnectionsPerUser: 1 });
     const h = await startGateway({ authenticate: asUser, limiter });
-    expect((await attempt(h, "admin")).outcome).toMatchObject({ closed: { code: CLOSE_CODES.FORBIDDEN } });
     expect((await attempt(h, "expired")).outcome).toMatchObject({ closed: { code: CLOSE_CODES.UNAUTHENTICATED } });
     expect(limiter.stats().users).toBe(0);
+  });
+
+  it("counts an ADMIN token like any other user: no role is refused", async () => {
+    const limiter = createConnectionLimiter({ ...LIMITER_DEFAULTS, maxConnectionsPerUser: 1 });
+    const h = await startGateway({ authenticate: asUser, limiter });
+    expect((await attempt(h, "admin")).outcome).toEqual({ authenticated: true });
+    expect(limiter.stats().users).toBe(1);
   });
 
   it("releases every slot of a 4429 connection and of the user's other connections", async () => {
@@ -980,7 +1039,7 @@ describe("per-user connection limit", () => {
 describe("replay admission", () => {
   it("closes a connection the feed turned away as replay_busy with 1013 and reason \"server busy\"", async () => {
     const h = await startGateway();
-    const { ws, subscription } = await authenticated(h, "?matchId=demo&since=5");
+    const { ws, subscription } = await subscribed(h, "?matchId=demo&since=5");
     const done = closed(ws);
     subscription.params.sink.close("replay_busy");
     expect(await done).toEqual({ code: CLOSE_CODES.TRY_AGAIN_LATER, reason: "server busy" });
@@ -998,7 +1057,7 @@ describe("database admission saturation", () => {
     expect(h.gateway.stats().connections).toBe(0);
     expect(limiterIsEmpty(limiter)).toBe(true); // refused before taking any connection slot
     overload.saturated = false;
-    await authenticated(h);
+    await subscribed(h);
   });
 
   it("checks live availability first (503 without Retry-After)", async () => {
@@ -1010,7 +1069,7 @@ describe("database admission saturation", () => {
   it("does not affect connections that are already open", async () => {
     const overload = { saturated: false };
     const h = await startGateway({ isOverloaded: () => overload.saturated });
-    const { ws, subscription } = await authenticated(h);
+    const { ws, subscription } = await subscribed(h);
     overload.saturated = true;
     await subscription.params.sink.send(JSON.stringify({ type: "ball", seq: 1 }));
     expect(ws.readyState).toBe(WebSocket.OPEN);
@@ -1026,14 +1085,13 @@ describe("database pool exhaustion", () => {
       meta: { connection_limit: 10, timeout: 10 },
     });
 
-  it("closes with 1013 \"server busy\" when the authentication lookup finds the pool exhausted", async () => {
+  it("closes with 1013 \"server busy\" when an optional token's lookup finds the pool exhausted", async () => {
     const h = await startGateway({ authenticate: async () => { throw poolTimeout(); } });
-    const ws = connect(h.url("?matchId=demo"));
-    await opened(ws);
+    const { ws, subscription } = await subscribed(h);
     const done = closed(ws);
-    ws.send(JSON.stringify({ type: "auth", token: "fan" }));
+    ws.send(auth("fan"));
     expect(await done).toEqual({ code: CLOSE_CODES.TRY_AGAIN_LATER, reason: "server busy" });
-    expect(h.feeds.subscriptions).toEqual([]);
+    await waitUntil(() => subscription.unsubscribe.mock.calls.length === 1, "unsubscribe");
   });
 
   it("still closes with 1011 for other database failures during authentication", async () => {
@@ -1043,16 +1101,15 @@ describe("database pool exhaustion", () => {
       meta: { error: "Transaction already closed: the transaction expired." },
     });
     const h = await startGateway({ authenticate: async () => { throw expired; } });
-    const ws = connect(h.url("?matchId=demo"));
-    await opened(ws);
+    const { ws } = await subscribed(h);
     const done = closed(ws);
-    ws.send(JSON.stringify({ type: "auth", token: "fan" }));
+    ws.send(auth("fan"));
     expect((await done).code).toBe(CLOSE_CODES.INTERNAL_ERROR);
   });
 
   it("closes a subscriber the feed shed as overloaded with 1013 \"server busy\"", async () => {
     const h = await startGateway();
-    const { ws, subscription } = await authenticated(h);
+    const { ws, subscription } = await subscribed(h);
     const done = closed(ws);
     subscription.params.sink.close("overloaded");
     expect(await done).toEqual({ code: CLOSE_CODES.TRY_AGAIN_LATER, reason: "server busy" });

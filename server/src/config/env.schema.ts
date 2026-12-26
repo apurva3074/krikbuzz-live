@@ -88,9 +88,11 @@ export const envSchema = z.object({
   DIRECT_DATABASE_URL: optional(z.string().optional()),
 
   // Comma-separated browser origins allowed to open the WebSocket (e.g.
-  // "https://app.example.com,https://www.example.com"). Unset = any origin;
-  // production must set it (see docs/realtime.md). Each entry must be an
-  // exact origin: scheme://host[:port], no path.
+  // "https://app.example.com,https://www.example.com"). Required in
+  // production. A request without an Origin header (a non-browser client)
+  // is always allowed; one with an Origin must match this list, or, outside
+  // production only, be a localhost origin. Each entry must be an exact
+  // origin: scheme://host[:port], no path. See docs/realtime.md.
   WS_ALLOWED_ORIGINS: optional(
     z
       .string()
@@ -109,24 +111,29 @@ export const envSchema = z.object({
 
   // WebSocket connection limits, enforced per server instance (see
   // docs/realtime.md). Defaults match DEFAULT_GATEWAY_LIMITS. "Per IP" means
-  // per IPv4 address or per IPv6 /64.
+  // per IPv4 address or per IPv6 /64. Connections are anonymous unless the
+  // client sends an optional token, so "unauthenticated" counts anonymous
+  // connections. The defaults admit well over 50 clients behind one address.
   WS_MAX_CONNECTIONS: integerSetting(1, 100_000, 1_000),
-  WS_MAX_UNAUTHENTICATED: integerSetting(1, 100_000, 100),
+  WS_MAX_UNAUTHENTICATED: integerSetting(1, 100_000, 1_000),
   WS_MAX_CONNECTIONS_PER_USER: integerSetting(1, 1_000, 5),
-  WS_MAX_CONNECTIONS_PER_IP: integerSetting(1, 100_000, 20),
-  WS_MAX_UNAUTHENTICATED_PER_IP: integerSetting(1, 100_000, 10),
-  WS_MAX_UPGRADES_PER_IP_PER_MINUTE: integerSetting(1, 10_000, 30),
+  WS_MAX_CONNECTIONS_PER_IP: integerSetting(1, 100_000, 500),
+  WS_MAX_UNAUTHENTICATED_PER_IP: integerSetting(1, 100_000, 500),
+  WS_MAX_UPGRADES_PER_IP_PER_MINUTE: integerSetting(1, 10_000, 100),
   // Proxies in front of the server that append to X-Forwarded-For. 0 (the
   // default) ignores the header. Set it only when the server is reachable
   // exclusively through those proxies.
   WS_TRUSTED_PROXY_HOPS: integerSetting(0, 10, 0),
   // Replay and read-admission limits, per instance (defaults match
-  // DEFAULT_FEED_LIMITS): a reconnect more than WS_MAX_REPLAY_EVENTS balls
-  // behind gets the snapshot instead of a replay; subscribers' database reads
+  // DEFAULT_FEED_LIMITS). A reconnect always replays every ball after its
+  // cursor. A LIVE subscriber that falls more than WS_MAX_RECOVERY_BACKLOG
+  // balls behind the feed is closed as a slow consumer (1013) instead of
+  // being caught up by reads outside the admission budget; it then
+  // reconnects into an admitted replay. Subscribers' database reads
   // (snapshots and replay pages) run at most WS_MAX_CONCURRENT_DB_READS at
   // once, with at most WS_MAX_DB_READ_WAITERS waiting (more are closed with
   // 1013). Values above WS_MAX_CONNECTIONS are allowed and simply unreachable.
-  WS_MAX_REPLAY_EVENTS: integerSetting(1, 100_000, 1_000),
+  WS_MAX_RECOVERY_BACKLOG: integerSetting(1, 100_000, 1_000),
   WS_MAX_CONCURRENT_DB_READS: integerSetting(1, 1_000, 8),
   WS_MAX_DB_READ_WAITERS: integerSetting(0, 10_000, 64),
 
@@ -169,6 +176,10 @@ export const envSchema = z.object({
   atMost("WS_MAX_CONNECTIONS_PER_IP", "WS_MAX_CONNECTIONS");
   atMost("WS_MAX_UNAUTHENTICATED_PER_IP", "WS_MAX_CONNECTIONS_PER_IP");
   atMost("WS_MAX_UNAUTHENTICATED_PER_IP", "WS_MAX_UNAUTHENTICATED");
+  // Production never accepts arbitrary browser origins.
+  if (env.NODE_ENV === "production" && env.WS_ALLOWED_ORIGINS === undefined) {
+    ctx.addIssue({ code: "custom", path: ["WS_ALLOWED_ORIGINS"], message: "is required in production" });
+  }
 });
 
 export type Env = z.infer<typeof envSchema>;
