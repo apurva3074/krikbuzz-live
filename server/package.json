@@ -16,7 +16,8 @@
     "db:migrate": "prisma migrate dev",
     "db:deploy:test": "tsx tests/support/deploy-test-db.ts",
     "admin:promote": "node dist/scripts/promote-admin.js",
-    "admin:promote:dev": "tsx src/scripts/promote-admin.ts"
+    "admin:promote:dev": "tsx src/scripts/promote-admin.ts",
+    "loadtest:ws": "tsx loadtest/ws-load-test.ts"
   },
   "dependencies": {
     "@prisma/client": "^6.19.3",
