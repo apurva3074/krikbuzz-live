@@ -20,7 +20,9 @@ const DB_NAME = "krikbuzz_prod";
 const DB_HOST = "db.example.internal";
 
 const userId = randomUUID();
-const fan = { id: userId, email: "apurva@example.com", role: "FAN" as const };
+const EMAIL = "apurva@example.com";
+/** Exactly what the CLI selects: { id, role }. */
+const fan = { id: userId, role: "FAN" as const };
 const admin = { ...fan, role: "ADMIN" as const };
 
 function knownError(code: string) {
@@ -48,7 +50,7 @@ beforeEach(() => {
   t = setup();
 });
 
-const confirmed = (email = fan.email) => [
+const confirmed = (email = EMAIL) => [
   "--email",
   email,
   "--confirm-database",
@@ -154,7 +156,7 @@ describe("runPromoteAdmin — database confirmation", () => {
   }
 
   it("missing both confirmations: shows the target (no credentials), refuses, exit 2", async () => {
-    expect(await t.run(["--email", fan.email])).toBe(EXIT_USAGE);
+    expect(await t.run(["--email", EMAIL])).toBe(EXIT_USAGE);
 
     expect(t.text()).toContain(`Target database: "${DB_NAME}" on host ${DB_HOST} (port 5432)`);
     expect(t.text()).toContain("confirmation of both the database name and host is required");
@@ -164,8 +166,8 @@ describe("runPromoteAdmin — database confirmation", () => {
   });
 
   it.each([
-    ["host missing (database confirmed)", ["--email", fan.email, "--confirm-database", DB_NAME]],
-    ["database missing (host confirmed)", ["--email", fan.email, "--confirm-host", DB_HOST]],
+    ["host missing (database confirmed)", ["--email", EMAIL, "--confirm-database", DB_NAME]],
+    ["database missing (host confirmed)", ["--email", EMAIL, "--confirm-host", DB_HOST]],
   ])("%s: refuses, exit 2, no database access", async (_label, argv) => {
     expect(await t.run(argv)).toBe(EXIT_USAGE);
 
@@ -181,7 +183,7 @@ describe("runPromoteAdmin — database confirmation", () => {
     ["prefix only", "krikbuzz"],
     ["empty", ""],
   ])("incorrect database confirmation (%s): refuses, exit 2", async (_label, value) => {
-    const argv = ["--email", fan.email, "--confirm-database", value, "--confirm-host", DB_HOST];
+    const argv = ["--email", EMAIL, "--confirm-database", value, "--confirm-host", DB_HOST];
     expect(await t.run(argv)).toBe(EXIT_USAGE);
 
     expect(t.text()).toContain("--confirm-database does not match the target");
@@ -199,7 +201,7 @@ describe("runPromoteAdmin — database confirmation", () => {
     ["a full connection string", DATABASE_URL],
     ["empty", ""],
   ])("incorrect host confirmation (%s): refuses, exit 2", async (_label, value) => {
-    const argv = ["--email", fan.email, "--confirm-database", DB_NAME, "--confirm-host", value];
+    const argv = ["--email", EMAIL, "--confirm-database", DB_NAME, "--confirm-host", value];
     expect(await t.run(argv)).toBe(EXIT_USAGE);
 
     expect(t.text()).toContain("--confirm-host does not match the target");
@@ -208,7 +210,7 @@ describe("runPromoteAdmin — database confirmation", () => {
   });
 
   it("both incorrect: names both flags, exit 2", async () => {
-    const argv = ["--email", fan.email, "--confirm-database", "neondb", "--confirm-host", "elsewhere.example"];
+    const argv = ["--email", EMAIL, "--confirm-database", "neondb", "--confirm-host", "elsewhere.example"];
     expect(await t.run(argv)).toBe(EXIT_USAGE);
 
     expect(t.text()).toContain("--confirm-database and --confirm-host does not match");
@@ -218,7 +220,7 @@ describe("runPromoteAdmin — database confirmation", () => {
   it("does not echo the supplied (wrong) confirmation values", async () => {
     await t.run([
       "--email",
-      fan.email,
+      EMAIL,
       "--confirm-database",
       "pasted-secret-db-value",
       "--confirm-host",
@@ -248,17 +250,19 @@ describe("runPromoteAdmin — promotion", () => {
 
     expect(await t.run(confirmed("  APURVA@example.com "))).toBe(EXIT_OK);
 
+    // Only { id, role } is ever selected: never the password hash or any other field.
     expect(t.db.user.findUnique).toHaveBeenCalledWith({
       where: { email: "apurva@example.com" },
-      select: { id: true, email: true, role: true },
+      select: { id: true, role: true },
     });
     expect(t.db.user.update).toHaveBeenCalledTimes(1);
     expect(t.db.user.update).toHaveBeenCalledWith({
       where: { id: userId, role: "FAN" },
       data: { role: "ADMIN" }, // nothing but the role is written
-      select: { id: true, email: true, role: true },
+      select: { id: true, role: true },
     });
     expect(t.text()).toContain(`Promoted apurva@example.com (id ${userId}): FAN -> ADMIN.`);
+    expect(t.text()).not.toMatch(/passwordHash|\$2[aby]\$/);
     expectSafeCompletion();
   });
 

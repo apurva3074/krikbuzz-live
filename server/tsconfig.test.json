@@ -1,11 +1,11 @@
 {
-  // Type-checks application code, tests and tooling config together.
+  // Type-checks application code, tests, the load-test tool and tooling config together.
   // Never emits: the production build uses tsconfig.json (src -> dist) only.
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "rootDir": ".",
     "noEmit": true
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "vitest.config.ts"],
+  "include": ["src/**/*.ts", "tests/**/*.ts", "loadtest/**/*.ts", "vitest.config.ts"],
   "exclude": ["node_modules", "dist"]
 }

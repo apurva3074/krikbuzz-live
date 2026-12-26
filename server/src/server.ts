@@ -2,7 +2,13 @@
 import { env } from "./config/env.js";
 import { createApp } from "./app.js";
 import { initPasswordHashing } from "./lib/password.js";
-import { prisma } from "./lib/prisma.js";
+import { databasePoolSummary, disconnectDatabases, prisma, simulatorPrisma } from "./lib/prisma.js";
+import { createFeedManager } from "./modules/realtime/realtime.feed.js";
+import { attachRealtimeGateway } from "./modules/realtime/realtime.gateway.js";
+import { startBallNotificationListenerFromEnv } from "./modules/realtime/realtime.listener.js";
+import { startSimulatorLeadership } from "./modules/simulator/simulator.leadership.js";
+import { createSimulatorOrchestrator } from "./modules/simulator/simulator.orchestrator.js";
+import { createSimulatorRepository } from "./modules/simulator/simulator.repository.js";
 import { startServer } from "./startServer.js";
 
 /** Error class and code only (e.g. "Error (EADDRINUSE)"); never messages or values. */
@@ -13,22 +19,121 @@ function describeStartupError(error: unknown): string {
 }
 
 try {
-  // Initialises the login dummy hash BEFORE the server accepts requests.
-  const server = await startServer({ initPasswordHashing, createApp, port: env.PORT });
+  // The simulator persists and recovers on its own pool; realtime reads use
+  // the main pool, so they can never starve simulator writes. Constructing
+  // these touches no database.
+  const simulatorRepository = createSimulatorRepository(simulatorPrisma);
+  const realtimeRepository = createSimulatorRepository(prisma);
+  // The demo match runs only while this process holds simulator leadership.
+  // POST /api/matches/:id/simulate hands it manual deliveries (503 unless it is running here).
+  const orchestrator = createSimulatorOrchestrator({
+    repository: simulatorRepository,
+    random: Math.random,
+    retryRandom: Math.random,
+  });
 
+  // Initialises the login dummy hash BEFORE the server accepts requests.
+  const server = await startServer({
+    initPasswordHashing,
+    createApp: () =>
+      createApp({
+        matches: {
+          store: realtimeRepository,
+          commands: orchestrator,
+          maxConcurrentHistoryReads: env.HTTP_MAX_CONCURRENT_BALL_HISTORY_READS,
+        },
+      }),
+    port: env.PORT,
+  });
+
+  for (const line of databasePoolSummary) console.log(`[database] ${line}`);
+  // Never throws: without a usable DIRECT_DATABASE_URL it logs an error and
+  // returns null, and the HTTP server keeps running.
+  const leadership = startSimulatorLeadership({
+    directDatabaseUrl: env.DIRECT_DATABASE_URL,
+    onLeader: (signal) => orchestrator.run(signal),
+  });
+
+  // Per-match feeds on this instance: they read deliveries from PostgreSQL
+  // when notified and serve the WebSocket gateway's subscribers, with
+  // bounded replays and one admission budget for subscribers' reads.
+  const feeds = createFeedManager({
+    store: realtimeRepository,
+    retryRandom: Math.random,
+    limits: {
+      maxRecoveryBacklog: env.WS_MAX_RECOVERY_BACKLOG,
+      maxConcurrentReads: env.WS_MAX_CONCURRENT_DB_READS,
+      maxReadWaiters: env.WS_MAX_DB_READ_WAITERS,
+    },
+  });
+  // Every instance listens for ball notifications on its own connection,
+  // independently of leadership. Never throws and never blocks startup: it
+  // retries in the background, and without a usable DIRECT_DATABASE_URL it
+  // logs an error and returns null.
+  const listener = startBallNotificationListenerFromEnv({
+    directDatabaseUrl: env.DIRECT_DATABASE_URL,
+    retryRandom: Math.random,
+    onNotification: (notification) => feeds.onNotification(notification),
+    onConnected: (event) => {
+      if (event.reconnect) console.log("[realtime-listener] reconnected: catching up active feeds");
+      feeds.onListenerConnected(event);
+    },
+  });
+  void listener?.ready.then((ready) => {
+    if (ready) console.log("[realtime-listener] ready");
+  });
+
+  // WebSocket upgrades on the same HTTP server (/ws). Refused with 503 while
+  // live notifications are unavailable (no listener, or reconnecting), and
+  // limited per instance, per client address and per user.
+  const gateway = attachRealtimeGateway({
+    server,
+    feeds,
+    isLiveAvailable: () => listener?.isListening ?? false,
+    isOverloaded: () => feeds.isSaturated(),
+    allowedOrigins: env.WS_ALLOWED_ORIGINS,
+    // Browser pages on localhost may connect outside production only.
+    allowLocalhostOrigins: env.NODE_ENV !== "production",
+    trustedProxyHops: env.WS_TRUSTED_PROXY_HOPS,
+    limits: {
+      maxConnections: env.WS_MAX_CONNECTIONS,
+      maxUnauthenticated: env.WS_MAX_UNAUTHENTICATED,
+      maxConnectionsPerUser: env.WS_MAX_CONNECTIONS_PER_USER,
+      maxConnectionsPerIp: env.WS_MAX_CONNECTIONS_PER_IP,
+      maxUnauthenticatedPerIp: env.WS_MAX_UNAUTHENTICATED_PER_IP,
+      maxUpgradesPerIpPerMinute: env.WS_MAX_UPGRADES_PER_IP_PER_MINUTE,
+    },
+  });
+
+  let shuttingDown = false;
   const shutdown = (signal: NodeJS.Signals): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`${signal} received, shutting down`);
     // Force exit if connections do not drain in time.
     setTimeout(() => process.exit(1), 10_000).unref();
-    server.close(() => {
-      prisma.$disconnect().finally(() => process.exit(0));
-    });
+    // 1. The gateway refuses new upgrades and closes every client with 1001
+    //    (unsubscribing it), so no socket keeps server.close() waiting.
+    // 2. Stop listening and release leadership (each bounded: at most ~5 s);
+    //    feeds stop after the listener, so no notification reaches a stopped feed.
+    // 3. Close the HTTP server and both database pools.
+    const stopRealtime = gateway
+      .close()
+      .catch(() => {})
+      .then(() => listener?.stop())
+      .then(() => feeds.stop());
+    void Promise.allSettled([stopRealtime, leadership?.stop()])
+      .finally(() => {
+        server.close(() => {
+          void disconnectDatabases().finally(() => process.exit(0));
+        });
+      });
   };
 
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 } catch (error) {
   console.error(`[startup] Server failed to start: ${describeStartupError(error)}. Exiting.`);
-  await prisma.$disconnect().catch(() => {});
+  await disconnectDatabases();
   process.exitCode = 1;
 }

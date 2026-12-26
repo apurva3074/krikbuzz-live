@@ -22,8 +22,10 @@ Errors use `{ "error": { "code", "message", "details"? } }`:
 (login), `403 FORBIDDEN` (authenticated, wrong role), `409 EMAIL_IN_USE`,
 `400 VALIDATION_ERROR` / `INVALID_JSON`, `500 INTERNAL_ERROR`.
 
-New accounts are always `FAN`. There is **no HTTP endpoint** that grants
-`ADMIN`; use the CLI below.
+New accounts are always `FAN`: signup never writes the `role` column, so
+the database default (`'FAN'`, set in the init migration) assigns it, and a
+client-supplied `role` (or any unknown field) is stripped by validation.
+There is **no HTTP endpoint** that grants `ADMIN`; use the CLI below.
 
 ## Promoting a user to ADMIN
 
@@ -43,7 +45,10 @@ production install without dev dependencies (`tsx` is dev-only). Configuration
 comes from the same validated loader as the server: real environment
 variables, falling back to `server/.env`. A production deployment must
 therefore provide the production `DATABASE_URL` (and the other required
-variables) in the environment where the command runs.
+variables) in the environment where the command runs. With
+`NODE_ENV=production` that includes `WS_ALLOWED_ORIGINS`: the CLI loads
+the same validated production configuration as the server, which refuses
+to load without it, even though the CLI itself opens no WebSocket.
 
 ### Step 1 — confirm the target database
 
@@ -77,7 +82,10 @@ direct hostnames are different values — confirm the one shown.
 
 The email is trimmed and lower-cased like signup/login. Only the `role`
 column is written (Prisma also updates `updatedAt`), and only if the user is
-still `FAN` at that moment.
+still `FAN` at that moment. The CLI selects only `{ id, role }` from the
+user, for the lookup and for the update's result: it never reads or prints
+the password hash or any other account field (messages name the user by the
+`--email` given).
 
 ### Results and exit codes
 
@@ -118,9 +126,29 @@ in the database (see limitations).
 
 - `npm run test:unit` — no database (Prisma mocked or unreachable placeholder).
 - `npm run test:integration` — **only** against the database in
-  `server/.env.test`, whose name must end in `_test` and differ from the
-  development database. A guard enforces this before any test runs and again
-  before every table reset. Apply migrations to it with `npm run db:deploy:test`.
+  `server/.env.test`. A guard enforces all of the following before any test
+  runs, in every test worker, before every table reset and before
+  `npm run db:deploy:test` (which applies migrations to it):
+  - the database name ends in `_test` and is not the development database;
+  - `TEST_DATABASE_EXPECTED_HOST` (required in `server/.env.test`) is set to
+    a bare hostname, and the test URLs (`DATABASE_URL` and
+    `DIRECT_DATABASE_URL`) are on exactly that host;
+  - `TEST_DATABASE_PROTECTED_HOSTS` (required, comma-separated hostnames of
+    the development and production databases) is set, and the expected test
+    host is none of them, nor the host of the development URLs in
+    `server/.env`.
+
+  Hosts are compared case-insensitively, with Neon's `-pooler` suffix
+  removed. Missing values fail closed (no test runs). Error messages name
+  only database names, never hosts or credentials.
+
+  **What this proves:** destructive test operations target the host you
+  declared as the test host, which is not one you declared or configured as
+  development or production. On Neon, a hostname identifies one compute
+  endpoint, which belongs to one branch. **What it does not prove:** that the
+  declared host really is your test branch, that the protected list is
+  complete, or anything about the data. Check the endpoint in the Neon
+  console when you set these values.
 
 ## Known limitations / deferred security work
 

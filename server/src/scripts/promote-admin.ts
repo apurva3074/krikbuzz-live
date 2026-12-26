@@ -130,8 +130,13 @@ export function describeDatabaseUrl(url: string): DatabaseTarget {
   return { database, host: parsed.hostname.toLowerCase(), port: parsed.port || undefined };
 }
 
-const userSelect = { id: true, email: true, role: true } as const;
-type PromotableUser = { id: string; email: string; role: UserRole };
+/**
+ * The only user fields the CLI reads or returns: never the password hash or
+ * any other account field. Messages name the user by the --email given
+ * (already normalised like signup and login), which is what the lookup matched.
+ */
+const userSelect = { id: true, role: true } as const;
+type PromotableUser = { id: string; role: UserRole };
 
 /** The minimal database surface the CLI uses (satisfied by the shared PrismaClient). */
 export interface PromoteDb {
@@ -232,11 +237,11 @@ export async function runPromoteAdmin(
       return EXIT_FAILURE;
     }
     if (user.role === UserRole.ADMIN) {
-      out(`${LOG_PREFIX} ${user.email} (id ${user.id}) is already ADMIN. No changes made.`);
+      out(`${LOG_PREFIX} ${args.email} (id ${user.id}) is already ADMIN. No changes made.`);
       return EXIT_OK;
     }
     if (user.role !== UserRole.FAN) {
-      err(`${LOG_PREFIX} Error: ${user.email} has role ${user.role}; only FAN users can be promoted. No changes made.`);
+      err(`${LOG_PREFIX} Error: ${args.email} has role ${user.role}; only FAN users can be promoted. No changes made.`);
       return EXIT_FAILURE;
     }
 
@@ -247,7 +252,7 @@ export async function runPromoteAdmin(
       select: userSelect,
     });
 
-    out(`${LOG_PREFIX} Promoted ${updated.email} (id ${updated.id}): FAN -> ${updated.role}.`);
+    out(`${LOG_PREFIX} Promoted ${args.email} (id ${updated.id}): FAN -> ${updated.role}.`);
     return EXIT_OK;
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") {

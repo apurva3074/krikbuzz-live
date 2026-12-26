@@ -1,4 +1,4 @@
-import { assertSafeTestDatabase, readEnvFile } from "./test-db-guard.js";
+import { assertSafeTestDatabase, readEnvFile, readTestHostPolicy } from "./test-db-guard.js";
 
 /**
  * Runs inside every integration test worker before its test file loads.
@@ -7,7 +7,7 @@ import { assertSafeTestDatabase, readEnvFile } from "./test-db-guard.js";
  */
 const devEnv = readEnvFile(new URL("../../.env", import.meta.url));
 
-assertSafeTestDatabase(process.env.DATABASE_URL, [devEnv.DATABASE_URL]);
+assertSafeTestDatabase(process.env.DATABASE_URL, [devEnv.DATABASE_URL, devEnv.DIRECT_DATABASE_URL], readTestHostPolicy(process.env));
 
 /**
  * Mirror production startup (src/server.ts → startServer): integration tests

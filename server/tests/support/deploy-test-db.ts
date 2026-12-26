@@ -9,12 +9,12 @@
  * printed.
  */
 import { spawnSync } from "node:child_process";
-import { assertSafeTestDatabase, readEnvFile } from "./test-db-guard.js";
+import { assertSafeTestDatabase, readEnvFile, readTestHostPolicy } from "./test-db-guard.js";
 
 const testEnv = readEnvFile(new URL("../../.env.test", import.meta.url));
 const devEnv = readEnvFile(new URL("../../.env", import.meta.url));
 
-const target = assertSafeTestDatabase(testEnv.DATABASE_URL, [devEnv.DATABASE_URL]);
+const target = assertSafeTestDatabase(testEnv.DATABASE_URL, [devEnv.DATABASE_URL, devEnv.DIRECT_DATABASE_URL], readTestHostPolicy(testEnv));
 console.log(`[db:deploy:test] applying migrations to test database "${target.database}"`);
 
 const result = spawnSync("npx", ["prisma", "migrate", "deploy"], {
