@@ -39,7 +39,7 @@ describe("POST /api/auth/signup — success", () => {
     expect(typeof res.body.token).toBe("string");
     const claims = verifyAccessToken(res.body.token);
     expect(claims.sub).toBe(res.body.user.id);
-    expect(claims.exp - claims.iat).toBe(3600);
+    expect(claims.exp - claims.iat).toBe(24 * 3600);
   });
 
   it("2. returns a user with exactly the five public fields", async () => {

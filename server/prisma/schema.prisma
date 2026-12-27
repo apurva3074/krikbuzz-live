@@ -42,6 +42,14 @@ enum PredictionBucket {
   RUNS_11_PLUS
 }
 
+/// Settlement state of a Prediction: PENDING until its over ends, then
+/// SETTLED (points awarded) or VOID (the over was never bowled).
+enum PredictionStatus {
+  PENDING
+  SETTLED
+  VOID
+}
+
 enum ExtraType {
   WIDE
   NO_BALL
@@ -194,6 +202,12 @@ model Ball {
   @@index([matchId, innings, loopNo, over])
 }
 
+/// One user's prediction of the runs (extras included) scored in one over:
+/// match + loop + innings + over (zero-based, like Ball.over). The loop is
+/// always the server's MatchState.loopNo, never client input. Inserted only
+/// while the MatchState row is locked (see predictions.repository.ts) and
+/// settled or voided in the transaction of the ball that ends its over or
+/// innings. CHECK constraints live in migration SQL.
 model Prediction {
   id String @id @default(uuid())
 
@@ -205,7 +219,13 @@ model Prediction {
   over    Int
 
   bucket PredictionBucket
+  status PredictionStatus @default(PENDING)
+  /// 10 (correct bucket), 3 (neighbouring) or 0; always 0 unless SETTLED.
   points Int              @default(0)
+  /// Runs scored in the over, extras included; set exactly when SETTLED.
+  actualRuns Int?
+  /// When it was settled or voided; null while PENDING.
+  settledAt  DateTime?
 
   createdAt DateTime @default(now())
 
@@ -214,9 +234,16 @@ model Prediction {
 
   @@unique([userId, matchId, loopNo, innings, over])
   @@index([matchId, loopNo, innings, over])
+  @@index([matchId, userId])
   @@index([userId])
 }
 
+/// A match chat message. `seq` numbers a match's messages 1, 2, 3, ... with
+/// no gaps, in commit order: it is assigned under a per-match advisory lock
+/// (chat.repository.ts), independently of Ball.seq. A message is visible
+/// unless it was moderated and rejected (isModerated AND NOT isApproved);
+/// new messages are stored unmoderated, so they are visible. CHECK
+/// constraints live in migration SQL.
 model ChatMessage {
   id String @id @default(uuid())
 
@@ -224,6 +251,7 @@ model ChatMessage {
 
   userId  String
   matchId String
+  seq     Int
 
   isModerated Boolean @default(false)
   isApproved  Boolean @default(false)
@@ -233,6 +261,7 @@ model ChatMessage {
   user  User  @relation(fields: [userId], references: [id])
   match Match @relation(fields: [matchId], references: [id])
 
+  @@unique([matchId, seq])
   @@index([matchId, createdAt])
   @@index([userId, createdAt])
 }

@@ -87,9 +87,15 @@ afterAll(async () => {
 });
 
 describe("migration 20261226090000_add_teams_and_players", () => {
-  it("is the last migration, after the Module 04 one", () => {
-    expect(MIGRATIONS.at(-1)).toBe(TEAMS_MIGRATION);
-    expect(MIGRATIONS.indexOf("20261225082602_add_match_state_and_lossless_ball")).toBe(MIGRATIONS.length - 2);
+  it("directly follows the Module 04 one, and precedes the Module 06 and 07 ones", () => {
+    const teams = MIGRATIONS.indexOf(TEAMS_MIGRATION);
+    expect(teams).toBeGreaterThan(0);
+    expect(MIGRATIONS[teams - 1]).toBe("20261225082602_add_match_state_and_lossless_ball");
+    expect(MIGRATIONS.slice(teams + 1)).toEqual([
+      "20261227090000_add_prediction_settlement",
+      "20261228090000_add_chat_message_seq",
+      "20261229090000_add_chat_send_function",
+    ]);
   });
 
   it("applies to an empty database: teams, players, constraints, and no foreign key from ball history to players", async () => {

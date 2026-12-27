@@ -256,6 +256,12 @@ export class LiveConnection {
         return
       }
       const expected = since === null ? 'ready' : 'resumed'
+      if (message.type === 'leaderboard' || message.type === 'chat') {
+        // Not part of the delivery stream: forwarded once announced, otherwise
+        // ignored (the server sends them only to live subscribers).
+        if (announced) this.options.onMessage(message)
+        return
+      }
       if (message.type === 'ready' || message.type === 'resumed') {
         if (message.type !== expected || announced) {
           this.protocolViolation({ kind: 'unexpected-message', message: `unexpected ${message.type} message`, messageType: message.type })

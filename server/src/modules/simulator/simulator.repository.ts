@@ -9,6 +9,7 @@
  */
 import { type Ball, type MatchState, type MatchStatus, Prisma } from "../../generated/prisma/client.js";
 import { isPoolExhaustedError } from "../../lib/prismaErrors.js";
+import { settlePredictionsForBall } from "../predictions/predictions.settlement.js";
 import type { Delivery, InningsConfig, InningsState } from "../scoring/scoring.types.js";
 import { DEMO_INNINGS_CONFIG } from "./simulator.config.js";
 import { SimulatorRepositoryError } from "./simulator.errors.js";
@@ -102,6 +103,17 @@ export function ballNotificationPayload(matchId: string, seq: number): string {
   const payload: BallNotificationPayload = { matchId, seq };
   return JSON.stringify(payload);
 }
+
+/**
+ * PostgreSQL channel notified, inside persistDelivery's transaction and after
+ * the ball notification, when that ball settled or voided at least one
+ * prediction. Same payload shape ({matchId, seq}: the ball that settled
+ * them). Delivered only when the transaction commits, so listeners never see
+ * a settlement that was rolled back, and always after the committed data is
+ * readable. Fixed literal in the notify query below (a unit test keeps the
+ * two in step).
+ */
+export const LEADERBOARD_NOTIFICATION_CHANNEL = "krikbuzz_leaderboard";
 
 /** PostgreSQL rejects NOTIFY payloads of 8000 bytes or more. */
 const MAX_NOTIFICATION_PAYLOAD_BYTES = 7_999;
@@ -353,10 +365,20 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
    * `lastSeq` against the committed row (READ COMMITTED) and gets
    * STALE_STATE. Any error rolls back both writes.
    *
-   * After the Ball insert succeeds, the same transaction notifies
-   * BALL_NOTIFICATION_CHANNEL with {"matchId","seq"}. PostgreSQL delivers
-   * a notification only when its transaction commits, so a rollback, a
-   * stale state or a duplicate seq never notifies anyone.
+   * After the Ball insert, while still holding the MatchState row lock, the
+   * ball's predictions are settled in the same transaction
+   * (predictions.settlement.ts): a ball that ends its over settles that
+   * over's predictions; a ball that ends its innings also voids the
+   * predictions for the innings' later overs. Any failure rolls back the
+   * ball, the state and the settlement together. Prediction submission takes
+   * the same row lock (predictions.repository.ts), so no prediction can be
+   * inserted for an over once its first ball is committed.
+   *
+   * The same transaction then notifies BALL_NOTIFICATION_CHANNEL with
+   * {"matchId","seq"} and, when it settled or voided any prediction,
+   * LEADERBOARD_NOTIFICATION_CHANNEL with the same payload. PostgreSQL
+   * delivers notifications only when their transaction commits, in order, so
+   * a rollback, a stale state or a duplicate seq never notifies anyone.
    */
   async function persistDelivery(params: PersistDeliveryParams): Promise<{ lastSeq: number }> {
     checkPersistRequest(params);
@@ -381,10 +403,16 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
           );
         }
         await tx.ball.create({ data: ballData });
+        const inningsEnded = nextState.loopNo !== delivery.loopNo || nextState.innings !== delivery.innings;
+        const settlement = await settlePredictionsForBall(tx, ballData, inningsEnded);
         // pg_notify returns void, which Prisma cannot deserialize, so it is
         // called as a row source. The payload is a bind parameter; the
         // channel is a fixed literal (== BALL_NOTIFICATION_CHANNEL).
         await tx.$queryRaw`SELECT 1 AS notified FROM pg_notify('krikbuzz_ball', ${notification})`;
+        if (settlement.settled + settlement.voided > 0) {
+          // == LEADERBOARD_NOTIFICATION_CHANNEL; after the ball's notification.
+          await tx.$queryRaw`SELECT 1 AS notified FROM pg_notify('krikbuzz_leaderboard', ${notification})`;
+        }
       }, PERSIST_TRANSACTION);
     } catch (error) {
       if (error instanceof SimulatorRepositoryError) throw error;

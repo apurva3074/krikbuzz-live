@@ -1387,3 +1387,251 @@ describe("player names in ball events", () => {
     expect(ball).toMatchObject({ strikerName: null, nonStrikerName: null, bowlerName: null, playerOutName: null });
   });
 });
+
+describe("leaderboard notifications", () => {
+  /** A leaderboard store whose reads are controlled by the test. */
+  function leaderboardStore() {
+    const reads: { resolve: (asOfSeq: number) => void; reject: (error: Error) => void }[] = [];
+    let active = 0;
+    let maxActive = 0;
+    const leaderboard = {
+      loadLeaderboard: (matchId: string) => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        return new Promise<{ matchId: string; asOfSeq: number; entries: { rank: number; userId: string; name: string; points: number }[] }>(
+          (resolve, reject) => {
+            reads.push({
+              resolve: (asOfSeq) => {
+                active -= 1;
+                resolve({ matchId, asOfSeq, entries: [{ rank: 1, userId: "u1", name: "Asha", points: asOfSeq }] });
+              },
+              reject: (error) => {
+                active -= 1;
+                reject(error);
+              },
+            });
+          },
+        );
+      },
+    };
+    return { leaderboard, reads, maxActive: () => maxActive };
+  }
+
+  async function liveSubscriber(): Promise<FakeSink> {
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: null, sink });
+    await flush();
+    return sink;
+  }
+
+  it("sends the leaderboard read after the notification to live subscribers, without moving the cursor", async () => {
+    const lb = leaderboardStore();
+    setUp({}, { leaderboard: lb.leaderboard });
+    store.commit(6);
+    const sinks = [await liveSubscriber(), await liveSubscriber()];
+
+    manager.onLeaderboardNotification({ matchId: "demo", seq: 6 });
+    await flush();
+    expect(lb.reads).toHaveLength(1); // one read shared by every subscriber
+    lb.reads[0]!.resolve(6);
+    await flush();
+    for (const sink of sinks) {
+      expect(sink.messages.at(-1)).toEqual({
+        type: "leaderboard",
+        matchId: "demo",
+        seq: 6,
+        asOfSeq: 6,
+        entries: [{ rank: 1, userId: "u1", name: "Asha", points: 6 }],
+      });
+    }
+
+    await commitAndNotify(2);
+    for (const sink of sinks) expect(sink.balls()).toEqual([7, 8]);
+  });
+
+  it("never delays ball delivery: balls flow while a leaderboard read hangs", async () => {
+    const lb = leaderboardStore();
+    setUp({}, { leaderboard: lb.leaderboard });
+    store.commit(6);
+    const sink = await liveSubscriber();
+
+    // The ball notification and the leaderboard notification of one commit, in order.
+    store.commit(1);
+    manager.onNotification({ matchId: "demo", seq: 7 });
+    manager.onLeaderboardNotification({ matchId: "demo", seq: 7 });
+    await flush();
+    await commitAndNotify(3);
+    expect(sink.balls()).toEqual([7, 8, 9, 10]);
+    expect(sink.types()).not.toContain("leaderboard"); // still being read
+
+    lb.reads[0]!.resolve(10);
+    await flush();
+    expect(sink.types().at(-1)).toBe("leaderboard");
+  });
+
+  it("does not send it to a subscriber that is not live yet", async () => {
+    const lb = leaderboardStore();
+    setUp({}, { leaderboard: lb.leaderboard });
+    store.commit(6);
+    const live = await liveSubscriber();
+    let releaseSnapshot!: () => void;
+    store.beforeSnapshot = () => new Promise<void>((resolve) => (releaseSnapshot = resolve));
+    const starting = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: null, sink: starting });
+    await flush();
+
+    manager.onLeaderboardNotification({ matchId: "demo", seq: 6 });
+    await flush();
+    lb.reads[0]!.resolve(6);
+    await flush();
+    expect(live.types().at(-1)).toBe("leaderboard");
+    expect(starting.messages).toEqual([]);
+
+    releaseSnapshot();
+    await flush();
+    expect(starting.types()).toEqual(["ready"]); // the protocol still starts with ready
+  });
+
+  it("reads one at a time per match and coalesces notifications that arrive during a read", async () => {
+    const lb = leaderboardStore();
+    setUp({}, { leaderboard: lb.leaderboard });
+    store.commit(6);
+    const sink = await liveSubscriber();
+
+    manager.onLeaderboardNotification({ matchId: "demo", seq: 6 });
+    await flush();
+    for (const seq of [12, 18, 24]) manager.onLeaderboardNotification({ matchId: "demo", seq });
+    await flush();
+    expect(lb.reads).toHaveLength(1);
+    lb.reads[0]!.resolve(6);
+    await flush();
+    expect(lb.reads).toHaveLength(2); // one more read for the three coalesced notifications
+    lb.reads[1]!.resolve(24);
+    await flush();
+    expect(lb.maxActive()).toBe(1);
+    expect(sink.messages.filter((m) => m.type === "leaderboard").map((m) => m.seq)).toEqual([6, 24]);
+  });
+
+  it("never sends a leaderboard older than the last one it sent", async () => {
+    const lb = leaderboardStore();
+    setUp({}, { leaderboard: lb.leaderboard });
+    store.commit(6);
+    const sink = await liveSubscriber();
+    manager.onLeaderboardNotification({ matchId: "demo", seq: 6 });
+    await flush();
+    manager.onLeaderboardNotification({ matchId: "demo", seq: 12 });
+    lb.reads[0]!.resolve(12);
+    await flush();
+    lb.reads[1]!.resolve(11); // impossible with serialized reads, guarded anyway
+    await flush();
+    expect(sink.messages.filter((m) => m.type === "leaderboard").map((m) => m.asOfSeq)).toEqual([12]);
+  });
+
+  it("logs a failed read, sends nothing, and keeps working", async () => {
+    const lb = leaderboardStore();
+    const errors: string[] = [];
+    setUp({}, { leaderboard: lb.leaderboard, logError: (line) => errors.push(line) });
+    store.commit(6);
+    const sink = await liveSubscriber();
+
+    manager.onLeaderboardNotification({ matchId: "demo", seq: 6 });
+    await flush();
+    lb.reads[0]!.reject(new Error("database down"));
+    await flush();
+    expect(sink.types()).not.toContain("leaderboard");
+    expect(errors.join("\n")).toMatch(/leaderboard of demo after seq 6 could not be read/);
+    expect(sink.closedWith).toBeNull(); // the subscriber is unaffected
+
+    manager.onLeaderboardNotification({ matchId: "demo", seq: 12 });
+    await flush();
+    lb.reads[1]!.resolve(12);
+    await flush();
+    expect(sink.types().at(-1)).toBe("leaderboard");
+  });
+
+  it("ignores notifications without a leaderboard store or without live subscribers", async () => {
+    store.commit(6);
+    const sink = await liveSubscriber();
+    expect(() => manager.onLeaderboardNotification({ matchId: "demo", seq: 6 })).not.toThrow();
+    await flush();
+    expect(sink.types()).toEqual(["ready"]);
+
+    const lb = leaderboardStore();
+    setUp({}, { leaderboard: lb.leaderboard });
+    manager.onLeaderboardNotification({ matchId: "demo", seq: 6 });
+    manager.onLeaderboardNotification({ matchId: "ghost", seq: 6 });
+    await flush();
+    expect(lb.reads).toHaveLength(0);
+  });
+});
+
+describe("chat notifications", () => {
+  const chat = (seq: number, matchId = "demo") => ({
+    id: `m${seq}`,
+    matchId,
+    seq,
+    text: `message ${seq}`,
+    createdAt: "2026-12-28T09:00:00.000Z",
+    user: { id: "u1", name: "Asha" },
+  });
+
+  it("sends committed chat messages to live subscribers at once, without a database read or moving the ball cursor", async () => {
+    store.commit(6);
+    const sinks = [new FakeSink(), new FakeSink()];
+    const subs = sinks.map((sink) => manager.subscribe({ matchId: "demo", since: null, sink }));
+    await flush();
+    const reads = store.deliveryCalls.length + store.snapshotCalls;
+
+    manager.onChatNotification(chat(1));
+    manager.onChatNotification(chat(2));
+    await flush();
+    for (const sink of sinks) {
+      expect(sink.messages.filter((m) => m.type === "chat")).toEqual([
+        { type: "chat", matchId: "demo", message: chat(1) },
+        { type: "chat", matchId: "demo", message: chat(2) },
+      ]);
+    }
+    expect(store.deliveryCalls.length + store.snapshotCalls).toBe(reads);
+    for (const sub of subs) expect(sub.lastSentSeq).toBe(6);
+
+    await commitAndNotify(2);
+    for (const sink of sinks) expect(sink.balls()).toEqual([7, 8]);
+  });
+
+  it("does not send chat to a subscriber that is not live yet (the protocol starts with ready)", async () => {
+    store.commit(6);
+    let release!: () => void;
+    store.beforeSnapshot = () => new Promise<void>((resolve) => (release = resolve));
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: null, sink });
+    await flush();
+    manager.onChatNotification(chat(1));
+    release();
+    await flush();
+    expect(sink.types()).toEqual(["ready"]);
+  });
+
+  it("ignores chat for matches without a feed, and invalid messages", async () => {
+    store.commit(6);
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: null, sink });
+    await flush();
+    manager.onChatNotification(chat(1, "other"));
+    manager.onChatNotification({ ...chat(2), seq: 0 });
+    await flush();
+    expect(sink.types()).toEqual(["ready"]);
+  });
+
+  it("a burst of chat never delays or reorders ball delivery", async () => {
+    store.commit(6);
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: null, sink });
+    await flush();
+    for (let seq = 1; seq <= 30; seq += 1) manager.onChatNotification(chat(seq));
+    await commitAndNotify(3);
+    for (let seq = 31; seq <= 60; seq += 1) manager.onChatNotification(chat(seq));
+    await commitAndNotify(3);
+    expect(sink.balls()).toEqual([7, 8, 9, 10, 11, 12]);
+    expect(sink.closedWith).toBeNull();
+  });
+});

@@ -74,20 +74,20 @@ describe("signAccessToken / verifyAccessToken", () => {
     expect(claims).toMatchObject({ sub: userId, iss: "krikbuzz-api", aud: "krikbuzz-client" });
   });
 
-  it("expires JWT_EXPIRES_IN (1h) after issue", () => {
+  it("expires JWT_EXPIRES_IN (24h) after issue", () => {
     const { iat, exp } = verifyAccessToken(signAccessToken(userId));
-    expect(env.JWT_EXPIRES_IN).toBe("1h");
-    expect(exp - iat).toBe(3600);
+    expect(env.JWT_EXPIRES_IN).toBe("24h");
+    expect(exp - iat).toBe(24 * 3600);
   });
 
   it("is valid just before expiry and rejected as expired just after", () => {
     vi.useFakeTimers({ now: new Date("2026-12-25T10:00:00.000Z") });
     const token = signAccessToken(userId);
 
-    vi.setSystemTime(new Date("2026-12-25T10:59:59.000Z"));
+    vi.setSystemTime(new Date("2026-12-26T09:59:59.000Z"));
     expect(verifyAccessToken(token).sub).toBe(userId);
 
-    vi.setSystemTime(new Date("2026-12-25T11:00:01.000Z"));
+    vi.setSystemTime(new Date("2026-12-26T10:00:01.000Z"));
     expectInvalid(token, "expired");
   });
 
@@ -187,7 +187,7 @@ describe("verifyAccessToken rejects", () => {
     });
 
     it("a lifetime longer than JWT_EXPIRES_IN, even if exp is in the future", () => {
-      const iat = nowSeconds() - 3700;
+      const iat = nowSeconds() - (24 * 3600 + 100);
       expectInvalid(craft({ iat, exp: iat + 7 * 24 * 3600 }, { expiresIn: undefined }), "expired");
     });
   });

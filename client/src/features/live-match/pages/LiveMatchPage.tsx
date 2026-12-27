@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { type ReactNode, useState } from 'react'
+import type { Match } from '../../../api/types/match'
 import { LiveSessionPanel } from '../components/LiveSessionPanel'
 import { MatchPicker } from '../components/MatchPicker'
-import type { LiveSessionFactory } from '../hooks/liveSessionStore'
+import type { ChatListener, LeaderboardListener, LiveSessionFactory, LiveSessionSnapshot } from '../hooks/liveSessionStore'
 import { createLiveMatchSession, useLiveMatchSession } from '../hooks/useLiveMatchSession'
 import { useMatches, type LoadMatches } from '../hooks/useMatches'
 
@@ -10,19 +11,32 @@ export interface LiveMatchPageProps {
   loadMatches?: LoadMatches
   /** Injectable for tests; defaults to a real LiveMatchSession. */
   createSession?: LiveSessionFactory
+  /**
+   * Extra content for the selected match, below its scoreboard (the app
+   * renders predictions here). It reads the same session snapshot: no second
+   * session or socket, and the scoreboard never depends on it.
+   */
+  renderMatchExtras?: (props: MatchExtrasProps) => ReactNode
+}
+
+export interface MatchExtrasProps {
+  match: Match
+  snapshot: LiveSessionSnapshot | null
+  subscribeLeaderboard: (listener: LeaderboardListener) => () => void
+  subscribeChat: (listener: ChatListener) => () => void
 }
 
 /**
  * Loads the matches and follows the selected one live. Until the user picks
  * one, the first LIVE match is selected.
  */
-export function LiveMatchPage({ loadMatches, createSession = createLiveMatchSession }: LiveMatchPageProps) {
+export function LiveMatchPage({ loadMatches, createSession = createLiveMatchSession, renderMatchExtras }: LiveMatchPageProps) {
   const { state, reload } = useMatches(loadMatches)
   const [chosenId, setChosenId] = useState<string | null>(null)
 
   const matches = state.kind === 'loaded' ? state.matches : []
   const selected = chosenId === null ? (matches.find((match) => match.status === 'LIVE') ?? null) : (matches.find((match) => match.id === chosenId) ?? null)
-  const { snapshot, retry } = useLiveMatchSession(selected, createSession)
+  const { snapshot, retry, subscribeLeaderboard, subscribeChat } = useLiveMatchSession(selected, createSession)
 
   if (state.kind === 'loading') return <p className="text-slate-400">Loading matches…</p>
 
@@ -45,7 +59,10 @@ export function LiveMatchPage({ loadMatches, createSession = createLiveMatchSess
       {selected === null ? (
         <p className="text-slate-400">Select a match to follow it live.</p>
       ) : (
-        <LiveSessionPanel match={selected} snapshot={snapshot} onRetry={retry} />
+        <div className="flex min-w-0 flex-col gap-6">
+          <LiveSessionPanel match={selected} snapshot={snapshot} onRetry={retry} />
+          {renderMatchExtras?.({ match: selected, snapshot, subscribeLeaderboard, subscribeChat })}
+        </div>
       )}
     </div>
   )

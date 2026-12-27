@@ -17,13 +17,25 @@
  * - All callbacks run one at a time, in arrival order, on one queue; a
  *   throwing callback is logged and never affects the connection.
  * - A keepalive query detects silently dead connections.
+ *
+ * With `onLeaderboardNotification`, the same connection also listens on
+ * LEADERBOARD_NOTIFICATION_CHANNEL (same payload shape: the ball that
+ * settled predictions). Its callbacks run on the same ordered queue; they
+ * must only start work (never await it), so a leaderboard can never hold
+ * up the ball notifications queued behind it.
  */
 import { fullJitter, type RetryRandom } from "../../lib/jitter.js";
 import pg from "pg";
 import { z } from "zod";
+import { CHAT_NOTIFICATION_CHANNEL, type ChatMessageView } from "../chat/chat.repository.js";
 import { resolveDirectDatabaseUrl } from "../simulator/simulator.leadership.js";
+import { chatMessageViewSchema } from "./realtime.messages.js";
 import { INT4_MAX } from "../simulator/simulator.innings.js";
-import { BALL_NOTIFICATION_CHANNEL, type BallNotificationPayload } from "../simulator/simulator.repository.js";
+import {
+  BALL_NOTIFICATION_CHANNEL,
+  type BallNotificationPayload,
+  LEADERBOARD_NOTIFICATION_CHANNEL,
+} from "../simulator/simulator.repository.js";
 
 export type BallNotification = BallNotificationPayload;
 
@@ -47,6 +59,19 @@ export function parseBallNotification(payload: string | undefined): ParsedNotifi
   const result = ballNotificationSchema.safeParse(json);
   if (!result.success) return { ok: false, reason: "payload does not match {matchId, seq}" };
   return { ok: true, notification: result.data };
+}
+
+/** Parses a `krikbuzz_chat` payload (a ChatMessageView); never throws. */
+export function parseChatNotification(payload: string | undefined): { ok: true; message: ChatMessageView } | { ok: false; reason: string } {
+  if (payload === undefined || payload === "") return { ok: false, reason: "empty payload" };
+  let json: unknown;
+  try {
+    json = JSON.parse(payload);
+  } catch {
+    return { ok: false, reason: "payload is not JSON" };
+  }
+  const result = chatMessageViewSchema.safeParse(json);
+  return result.success ? { ok: true, message: result.data } : { ok: false, reason: "payload is not a chat message" };
 }
 
 export type ListenerState = "connecting" | "listening" | "reconnecting" | "stopping" | "stopped";
@@ -85,6 +110,17 @@ export interface ListenerOptions {
   connectionString: string;
   /** A valid notification arrived. */
   onNotification: (notification: BallNotification) => void | Promise<void>;
+  /**
+   * A valid leaderboard notification arrived (predictions were settled by
+   * ball `seq`). Optional: without it the channel is not listened to.
+   */
+  onLeaderboardNotification?: (notification: BallNotification) => void;
+  /**
+   * A committed chat message (the notification carries the whole message).
+   * Optional: without it the chat channel is not listened to. Must only
+   * start work, like onLeaderboardNotification.
+   */
+  onChatNotification?: (message: ChatMessageView) => void;
   /** LISTEN is (re-)registered; on a reconnect, reconcile every active match. */
   onConnected?: (event: ConnectedEvent) => void | Promise<void>;
   log?: (message: string) => void;
@@ -222,14 +258,37 @@ export function startBallNotificationListener(options: ListenerOptions): BallNot
     s.client.end().catch(() => {});
   }
 
+  /** The channels LISTENed to, in order. */
+  const channels = [
+    BALL_NOTIFICATION_CHANNEL,
+    ...(options.onLeaderboardNotification ? [LEADERBOARD_NOTIFICATION_CHANNEL] : []),
+    ...(options.onChatNotification ? [CHAT_NOTIFICATION_CHANNEL] : []),
+  ];
+
   function onNotification(message: pg.Notification): void {
-    if (message.channel !== BALL_NOTIFICATION_CHANNEL) return;
+    if (message.channel === CHAT_NOTIFICATION_CHANNEL && options.onChatNotification !== undefined) {
+      const parsed = parseChatNotification(message.payload);
+      if (!parsed.ok) {
+        log(`ignored malformed chat notification: ${parsed.reason} (${Buffer.byteLength(message.payload ?? "")} bytes)`);
+        return;
+      }
+      const onChat = options.onChatNotification;
+      enqueue("onChatNotification", () => onChat(parsed.message));
+      return;
+    }
+    const leaderboard = message.channel === LEADERBOARD_NOTIFICATION_CHANNEL && options.onLeaderboardNotification !== undefined;
+    if (message.channel !== BALL_NOTIFICATION_CHANNEL && !leaderboard) return;
     const parsed = parseBallNotification(message.payload);
     if (!parsed.ok) {
       log(`ignored malformed notification: ${parsed.reason} (${Buffer.byteLength(message.payload ?? "")} bytes)`);
       return;
     }
     const { notification } = parsed;
+    if (leaderboard) {
+      const onLeaderboard = options.onLeaderboardNotification!;
+      enqueue("onLeaderboardNotification", () => onLeaderboard(notification));
+      return;
+    }
     enqueue("onNotification", () => options.onNotification(notification));
   }
 
@@ -252,7 +311,7 @@ export function startBallNotificationListener(options: ListenerOptions): BallNot
     session = s;
     try {
       await client.connect();
-      await client.query(`LISTEN ${client.escapeIdentifier(BALL_NOTIFICATION_CHANNEL)}`);
+      for (const channel of channels) await client.query(`LISTEN ${client.escapeIdentifier(channel)}`);
       if (s.lost.signal.aborted || stopping.signal.aborted) return null;
       return s;
     } catch (error) {
@@ -327,7 +386,11 @@ export function startBallNotificationListener(options: ListenerOptions): BallNot
       s.lost.abort();
       if (wasListening) {
         try {
-          await withTimeout(s.client.query(`UNLISTEN ${s.client.escapeIdentifier(BALL_NOTIFICATION_CHANNEL)}`), 2_000, "unlisten");
+          await withTimeout(
+            Promise.all(channels.map((channel) => s.client.query(`UNLISTEN ${s.client.escapeIdentifier(channel)}`))),
+            2_000,
+            "unlisten",
+          );
         } catch {
           // Closing the connection unregisters LISTEN anyway.
         }

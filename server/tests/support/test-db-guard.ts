@@ -25,6 +25,10 @@ import { parse } from "dotenv";
  * (or configured locally) as development or production. On Neon a hostname
  * names one compute endpoint, which belongs to one branch.
  *
+ * In addition, independently of all configuration, the known DEVELOPMENT and
+ * LIVE endpoints are always refused and only INTENDED_TEST_DATABASE (one host,
+ * one database name) is ever accepted (KNOWN_PROTECTED_DATABASE_HOSTS below).
+ *
  * What it does NOT prove: that the declared host really is your test branch
  * (the declaration is only as correct as you made it), that the protected
  * list is complete, or anything about the data in the database. Separate
@@ -40,6 +44,41 @@ export interface DatabaseTarget {
 }
 
 const TEST_DB_SUFFIX = "_test";
+
+/**
+ * Krickbuzz's Neon endpoints that tests must NEVER reach, whatever the
+ * environment files say (normalised form: lower case, no "-pooler"). Fixed
+ * in code so that a wrong or missing TEST_DATABASE_PROTECTED_HOSTS cannot
+ * unprotect them. Hostnames only, never credentials.
+ *
+ * DEVELOPMENT's database is also named "krikbuzz_test", so the "_test" name
+ * rule alone cannot tell it apart: only the host does.
+ */
+export const KNOWN_PROTECTED_DATABASE_HOSTS: Readonly<Record<"development" | "live", string>> = Object.freeze({
+  development: "ep-summer-mountain-bihe5adu.c-5.ap-southeast-1.aws.neon.tech",
+  live: "ep-dark-scene-bs3idfix.c-7.ap-southeast-1.aws.neon.tech",
+});
+
+/**
+ * The ONLY database destructive test operations may target: exactly this
+ * host (pooled or direct) and database name. Anything else is refused, even
+ * when the environment files agree with each other.
+ */
+export const INTENDED_TEST_DATABASE: Readonly<DatabaseTarget> = Object.freeze({
+  host: "ep-muddy-bonus-bigzgpqg.c-5.ap-southeast-1.aws.neon.tech",
+  database: "krikbuzz_test",
+});
+
+/** Refuses the known DEVELOPMENT and LIVE endpoints, then anything but the intended TEST database. */
+function checkKnownTargets(target: DatabaseTarget): void {
+  const protectedHosts = Object.values(KNOWN_PROTECTED_DATABASE_HOSTS);
+  if (protectedHosts.includes(target.host)) {
+    throw new UnsafeTestDatabaseError("the target is a protected Krickbuzz database (development or live).");
+  }
+  if (target.host !== INTENDED_TEST_DATABASE.host || target.database !== INTENDED_TEST_DATABASE.database) {
+    throw new UnsafeTestDatabaseError("the target is not the intended Krickbuzz test database.");
+  }
+}
 
 export class UnsafeTestDatabaseError extends Error {
   constructor(reason: string) {
@@ -190,6 +229,9 @@ export function assertSafeTestDatabase(
       );
     }
   }
+
+  // Last, independent of every configured value: never DEVELOPMENT or LIVE, only TEST.
+  checkKnownTargets(target);
 
   return target;
 }

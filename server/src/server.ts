@@ -5,6 +5,7 @@ import { initPasswordHashing } from "./lib/password.js";
 import { databasePoolSummary, disconnectDatabases, prisma, simulatorPrisma } from "./lib/prisma.js";
 import { createFeedManager } from "./modules/realtime/realtime.feed.js";
 import { attachRealtimeGateway } from "./modules/realtime/realtime.gateway.js";
+import { createPredictionRepository } from "./modules/predictions/predictions.repository.js";
 import { startBallNotificationListenerFromEnv } from "./modules/realtime/realtime.listener.js";
 import { startSimulatorLeadership } from "./modules/simulator/simulator.leadership.js";
 import { createSimulatorOrchestrator } from "./modules/simulator/simulator.orchestrator.js";
@@ -28,6 +29,9 @@ try {
   // Player names for every ball event (REST history, replays, live balls): one
   // cache on the main pool, shared by the HTTP routes and the feeds.
   const players = createPlayerDirectory(prisma);
+  // Predictions and leaderboards on the main pool: submissions lock the same
+  // MatchState row as the simulator's ball transactions (on its own pool).
+  const predictions = createPredictionRepository(prisma);
   // The demo match runs only while this process holds simulator leadership.
   // POST /api/matches/:id/simulate hands it manual deliveries (503 unless it is running here).
   const orchestrator = createSimulatorOrchestrator({
@@ -47,6 +51,7 @@ try {
           players,
           maxConcurrentHistoryReads: env.HTTP_MAX_CONCURRENT_BALL_HISTORY_READS,
         },
+        predictions,
       }),
     port: env.PORT,
   });
@@ -65,6 +70,8 @@ try {
   const feeds = createFeedManager({
     store: realtimeRepository,
     players,
+    // Leaderboards sent to live subscribers after a settlement (one read per match per instance).
+    leaderboard: predictions,
     retryRandom: Math.random,
     limits: {
       maxRecoveryBacklog: env.WS_MAX_RECOVERY_BACKLOG,
@@ -80,6 +87,10 @@ try {
     directDatabaseUrl: env.DIRECT_DATABASE_URL,
     retryRandom: Math.random,
     onNotification: (notification) => feeds.onNotification(notification),
+    // Starts the read and returns: never holds up the ball notifications behind it.
+    onLeaderboardNotification: (notification) => feeds.onLeaderboardNotification(notification),
+    // Chat notifications carry the committed message: broadcast without a database read.
+    onChatNotification: (message) => feeds.onChatNotification(message),
     onConnected: (event) => {
       if (event.reconnect) console.log("[realtime-listener] reconnected: catching up active feeds");
       feeds.onListenerConnected(event);

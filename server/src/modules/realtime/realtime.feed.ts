@@ -64,12 +64,17 @@ import { fullJitter, type RetryRandom } from "../../lib/jitter.js";
 import type { Delivery } from "../scoring/scoring.types.js";
 import { SimulatorRepositoryError } from "../simulator/simulator.errors.js";
 import { INT4_MAX } from "../simulator/simulator.innings.js";
+import type { PredictionRepository } from "../predictions/predictions.repository.js";
 import type { SimulatorRepository } from "../simulator/simulator.repository.js";
 import { NO_PLAYER_DIRECTORY, type PlayerDirectory } from "../teams/players.directory.js";
 import type { BallNotification, ConnectedEvent } from "./realtime.listener.js";
-import { type PlayerNames, toBallEvent, toReadyMessage, toResumedMessage } from "./realtime.messages.js";
+import type { ChatMessageView } from "../chat/chat.repository.js";
+import { type PlayerNames, toBallEvent, toChatEvent, toLeaderboardMessage, toReadyMessage, toResumedMessage } from "./realtime.messages.js";
 
 export type FeedStore = Pick<SimulatorRepository, "loadDeliveriesAfter" | "loadMatchSnapshot">;
+
+/** Where leaderboards are read after a settlement (the main pool's prediction repository). */
+export type LeaderboardStore = Pick<PredictionRepository, "loadLeaderboard">;
 
 /** Why the feed ended a subscription (the gateway maps these to close codes). */
 export type SubscriberCloseReason =
@@ -174,6 +179,23 @@ export interface FeedManager {
   subscribe(params: { matchId: string; since: number | null; sink: SubscriberSink }): Subscription;
   /** Listener callback: a match may have new deliveries. Never waits for subscribers. */
   onNotification(notification: BallNotification): void;
+  /**
+   * Listener callback: ball `seq` settled predictions. Reads the match's
+   * leaderboard (one read at a time per match, coalesced) and sends it to the
+   * feed's LIVE subscribers. Returns at once: never awaited by the listener,
+   * so it cannot delay ball delivery, and a failed read is only logged (the
+   * ball was committed before the notification existed; nothing is rolled
+   * back or retried).
+   */
+  onLeaderboardNotification(notification: BallNotification): void;
+  /**
+   * Listener callback: a committed chat message. Serialized once and offered
+   * to the match feed's LIVE subscribers, synchronously, with no database
+   * read; it never touches the ball cursor. Subscribers that are not live,
+   * or whose queue is full, do not get it: clients detect the gap in
+   * `message.seq` and recover it over REST.
+   */
+  onChatNotification(message: ChatMessageView): void;
   /** Listener callback after (re)connecting: every active feed re-reads from PostgreSQL. */
   onListenerConnected(event: ConnectedEvent): void;
   stats(): FeedStats[];
@@ -194,6 +216,11 @@ export interface FeedManagerOptions {
   retryRandom?: RetryRandom;
   /** Player names for ball events (default: none, every name field null). */
   players?: PlayerDirectory;
+  /**
+   * Leaderboards to publish after a leaderboard notification. Without it,
+   * leaderboard notifications are ignored (clients still read it over REST).
+   */
+  leaderboard?: LeaderboardStore;
 }
 
 /** One serialized ball, shared by every subscriber of a feed. */
@@ -416,6 +443,18 @@ class Subscriber implements Subscription {
       return;
     }
     this.buffer.push(event);
+  }
+
+  /**
+   * A non-ball message (a leaderboard) for a LIVE subscriber, queued after
+   * every ball already queued; it does not move the cursor. Dropped while
+   * starting or syncing (the protocol sends nothing but balls before the
+   * subscriber is live) and when the queue is full: it never delays or
+   * displaces a ball, and the client re-reads it over REST on (re)connect.
+   */
+  offerSide(data: string): void {
+    if (this.state !== "live" || this.queue.length >= this.limits.maxQueuedMessages) return;
+    this.push({ data, cursorAfter: this.cursor! });
   }
 
   /** Runs the fresh-connection or reconnect start, then syncs to live. */
@@ -749,6 +788,17 @@ class MatchFeed {
     }
   }
 
+  /** Offers a non-ball message to every live subscriber (see Subscriber.offerSide). */
+  broadcastSide(data: string): void {
+    if (this.closed) return;
+    for (const subscriber of [...this.subscribers]) subscriber.offerSide(data);
+  }
+
+  get hasLiveSubscribers(): boolean {
+    for (const subscriber of this.subscribers) if (subscriber.isLive) return true;
+    return false;
+  }
+
   remove(subscriber: Subscriber): void {
     this.subscribers.delete(subscriber);
     if (this.subscribers.size === 0) this.close();
@@ -860,6 +910,46 @@ export function createFeedManager(options: FeedManagerOptions): FeedManager {
   const closedFeeds = new Set<MatchFeed>();
   let stopped = false;
 
+  /**
+   * Leaderboard publishing, per match: one read at a time; notifications
+   * during a read coalesce into one more read (of the newest data). Reads
+   * run one after another, so each sees at least the data of the one
+   * before; a result older than the last one sent (lower asOfSeq) is never
+   * sent anyway.
+   */
+  interface Publisher {
+    pendingSeq: number | null;
+    lastAsOfSeq: number | null;
+    run: Promise<void>;
+  }
+  const publishers = new Map<string, Publisher>();
+  const leaderboardStore = options.leaderboard;
+
+  async function publishLeaderboards(matchId: string, publisher: Publisher): Promise<void> {
+    // Starts on a later turn, so onLeaderboardNotification returns before any work.
+    await Promise.resolve();
+    try {
+      while (publisher.pendingSeq !== null && !stopped) {
+        const seq = publisher.pendingSeq;
+        publisher.pendingSeq = null;
+        let data: string | null = null;
+        try {
+          const leaderboard = await leaderboardStore!.loadLeaderboard(matchId);
+          if (leaderboard !== null && (publisher.lastAsOfSeq === null || leaderboard.asOfSeq >= publisher.lastAsOfSeq)) {
+            publisher.lastAsOfSeq = leaderboard.asOfSeq;
+            data = JSON.stringify(toLeaderboardMessage(leaderboard, seq));
+          }
+        } catch (error) {
+          logError(`leaderboard of ${matchId} after seq ${seq} could not be read or serialized (${describe(error)}); not sent`);
+        }
+        if (data !== null && !stopped) feeds.get(matchId)?.broadcastSide(data);
+      }
+    } finally {
+      // Same turn as the loop's last check: a request is either seen by the loop or starts a new one.
+      if (publishers.get(matchId) === publisher) publishers.delete(matchId);
+    }
+  }
+
   const onEmpty = (feed: MatchFeed) => {
     if (feeds.get(feed.matchId) === feed) feeds.delete(feed.matchId);
     closedFeeds.add(feed);
@@ -886,6 +976,33 @@ export function createFeedManager(options: FeedManagerOptions): FeedManager {
 
     onNotification({ matchId, seq }) {
       feeds.get(matchId)?.notified(seq);
+    },
+
+    onChatNotification(message) {
+      if (stopped) return;
+      const feed = feeds.get(message.matchId);
+      if (feed === undefined) return;
+      let data: string;
+      try {
+        data = JSON.stringify(toChatEvent(message));
+      } catch (error) {
+        logError(`chat message ${message.matchId}#${message.seq} could not be serialized (${describe(error)}); not sent`);
+        return;
+      }
+      feed.broadcastSide(data);
+    },
+
+    onLeaderboardNotification({ matchId, seq }) {
+      if (stopped || leaderboardStore === undefined) return;
+      if (!(feeds.get(matchId)?.hasLiveSubscribers ?? false)) return;
+      const running = publishers.get(matchId);
+      if (running !== undefined) {
+        running.pendingSeq = Math.max(running.pendingSeq ?? 0, seq);
+        return;
+      }
+      const publisher: Publisher = { pendingSeq: seq, lastAsOfSeq: null, run: Promise.resolve() };
+      publishers.set(matchId, publisher);
+      publisher.run = publishLeaderboards(matchId, publisher);
     },
 
     onListenerConnected() {
@@ -916,7 +1033,7 @@ export function createFeedManager(options: FeedManagerOptions): FeedManager {
       const all = [...feeds.values()];
       for (const feed of all) for (const subscriber of [...feed.subscribers]) subscriber.end("shutdown");
       for (const feed of all) feed.close();
-      await Promise.allSettled([...closedFeeds].map((feed) => feed.settled()));
+      await Promise.allSettled([...[...closedFeeds].map((feed) => feed.settled()), ...[...publishers.values()].map((p) => p.run)]);
     },
   };
 }
