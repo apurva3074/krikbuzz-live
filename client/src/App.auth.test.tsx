@@ -21,7 +21,7 @@ function stubServer() {
 }
 
 beforeEach(() => {
-  window.location.hash = ''
+  window.location.hash = '#/matches'
 })
 afterEach(() => {
   window.location.hash = ''
@@ -90,6 +90,7 @@ describe('App: authentication and the public live match', () => {
     const t = await renderApp()
     await userEvent.click(screen.getByRole('link', { name: 'Login' }))
     expect(await screen.findByRole('heading', { name: 'Log in' })).toBeInTheDocument()
+    expect(window.location.hash).toBe('#/login?next=%2Fmatches')
     expectSameLiveSession(t) // the match page stays mounted under the login page
 
     await userEvent.type(screen.getByLabelText('Email', { selector: 'input' }), 'asha@example.com')
@@ -99,6 +100,7 @@ describe('App: authentication and the public live match', () => {
     expect(screen.getByText('Signed in as', { exact: false })).toHaveTextContent(ASHA.name)
     expect(screen.queryByRole('heading', { name: 'Log in' })).not.toBeInTheDocument()
     expect(t.auth.storage.data.get('krickbuzz.accessToken')).toBe(TOKEN)
+    expect(window.location.hash).toBe('#/matches')
     expectSameLiveSession(t)
 
     await userEvent.click(screen.getByRole('button', { name: 'Logout' }))
@@ -129,7 +131,7 @@ describe('App: authentication and the public live match', () => {
     await userEvent.type(screen.getByLabelText('Confirm password', { selector: 'input' }), 'secret-password')
     await userEvent.click(screen.getByRole('button', { name: 'Sign up' }))
     expect(await screen.findByRole('button', { name: 'Logout' })).toBeInTheDocument()
-    expect(window.location.hash).toBe('#/')
+    expect(window.location.hash).toBe('#/matches')
     expectSameLiveSession(t)
   })
 })

@@ -191,3 +191,44 @@ describe('LiveMatchPage with the real LiveMatchSession (fake sockets)', () => {
     expect(recorder.sockets.every((socket) => socket.detached)).toBe(true)
   })
 })
+
+describe('LiveMatchPage: the match in the route', () => {
+  async function renderRouted(matchId: string | null, onSelectMatch = vi.fn()) {
+    const fake = fakeSessionFactory()
+    const matchesLoader = loader()
+    const page = (id: string | null) => <LiveMatchPage loadMatches={matchesLoader.load} createSession={fake.factory} matchId={id} onSelectMatch={onSelectMatch} />
+    const { rerender } = render(page(matchId))
+    await matchesLoader.resolve([DEMO_MATCH, COMPLETED_MATCH])
+    return { fake, rerender: (id: string | null) => rerender(page(id)), onSelectMatch }
+  }
+
+  it('follows the match the route names instead of the live one', async () => {
+    const { fake } = await renderRouted('final')
+    expect(fake.active().map((session) => session.matchId)).toEqual(['final'])
+  })
+
+  it('switches when the route names another match, and keeps the selection when the route drops the id', async () => {
+    const { fake, rerender } = await renderRouted(null)
+    expect(fake.active().map((session) => session.matchId)).toEqual(['demo'])
+    rerender('final')
+    expect(fake.active().map((session) => session.matchId)).toEqual(['final'])
+    const final = fake.latest()
+    rerender(null)
+    expect(fake.latest()).toBe(final)
+    expect(final.disposed).toBe(false)
+  })
+
+  it('reports a picked match so the route can follow it', async () => {
+    const { onSelectMatch } = await renderRouted(null)
+    await userEvent.click(screen.getByRole('button', { name: /Cup Final/ }))
+    expect(onSelectMatch).toHaveBeenCalledWith('final')
+  })
+
+  it('says when the routed match does not exist, and offers the live one', async () => {
+    const { fake } = await renderRouted('gone')
+    expect(screen.getByRole('alert')).toHaveTextContent('That match could not be found.')
+    expect(fake.sessions).toHaveLength(0)
+    await userEvent.click(screen.getByRole('button', { name: 'Show the live match' }))
+    expect(fake.active().map((session) => session.matchId)).toEqual(['demo'])
+  })
+})

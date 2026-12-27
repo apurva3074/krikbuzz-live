@@ -1,8 +1,8 @@
-import { loginHash, signupHash } from '../../../app/navigation'
+import { loginHash, routeDestination, signupHash, useRoute } from '../../../app/navigation'
 import { useAuth } from '../useAuth'
 
 const linkClass =
-  'rounded-md px-3 py-1.5 text-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400'
+  'rounded-full px-4 py-2 text-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400'
 
 /**
  * The header's account area: Login / Sign Up for visitors, the user's name
@@ -11,14 +11,16 @@ const linkClass =
  */
 export function HeaderAuth() {
   const { state, logout, retry } = useAuth()
+  // Return to the page the visitor is on (the landing page or the matches).
+  const next = routeDestination(useRoute())
 
   if (state.status === 'authenticated') {
     return (
       <div className="flex items-center gap-3">
-        <span className="max-w-[12rem] truncate text-sm text-slate-300" title={state.user.name}>
+        <span className="max-w-[10rem] truncate text-sm text-slate-300" title={state.user.name}>
           Signed in as <span className="font-medium text-slate-100">{state.user.name}</span>
         </span>
-        <button type="button" onClick={logout} className={`${linkClass} border border-slate-700 text-slate-200 hover:bg-slate-800`}>
+        <button type="button" onClick={logout} className={`${linkClass} border border-slate-700 text-slate-100 hover:bg-slate-800`}>
           Logout
         </button>
       </div>
@@ -44,11 +46,11 @@ export function HeaderAuth() {
   }
 
   return (
-    <nav aria-label="Account" className="flex items-center gap-2">
-      <a href={loginHash()} className={`${linkClass} text-slate-200 hover:bg-slate-800`}>
+    <nav aria-label="Account" className="flex items-center gap-1">
+      <a href={loginHash(next)} className={`${linkClass} text-slate-100 hover:text-white`}>
         Login
       </a>
-      <a href={signupHash()} className={`${linkClass} bg-emerald-500 text-slate-950 hover:bg-emerald-400`}>
+      <a href={signupHash(next)} className={`${linkClass} bg-white text-slate-950 hover:bg-emerald-400`}>
         Sign Up
       </a>
     </nav>

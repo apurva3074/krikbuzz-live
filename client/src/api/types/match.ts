@@ -6,6 +6,22 @@
 export const MATCH_STATUSES = ['UPCOMING', 'LIVE', 'COMPLETED'] as const
 export type MatchStatus = (typeof MATCH_STATUSES)[number]
 
+export const MATCH_FORMATS = ['T20', 'ODI', 'TEST'] as const
+export type MatchFormat = (typeof MATCH_FORMATS)[number]
+
+export const RESULT_TYPES = ['WON_BY_RUNS', 'WON_BY_WICKETS', 'TIE'] as const
+export type ResultType = (typeof RESULT_TYPES)[number]
+
+/**
+ * The result of the match's most recently completed loop (`latestResult`).
+ * For the looping demo match this is the previous loop's result while the
+ * current one is live.
+ */
+export type MatchResult = { loopNo: number; summary: string } & (
+  | { resultType: 'WON_BY_RUNS' | 'WON_BY_WICKETS'; winnerTeamId: string; margin: number }
+  | { resultType: 'TIE'; winnerTeamId: null; margin: null }
+)
+
 /** One side of a match (`teams[]`). */
 export interface Team {
   id: string
@@ -39,6 +55,13 @@ interface MatchIdentity {
   id: string
   name: string
   status: MatchStatus
+  /** Null when not known. */
+  venue: string | null
+  format: MatchFormat
+  /** Scheduled start (ISO 8601); null when not scheduled (the always-live demo match). */
+  startsAt: string | null
+  /** Null before any loop of the match has completed. */
+  latestResult: MatchResult | null
   /** Team 1 first, then team 2. A side without a team is left out, so this can have 0, 1 or 2 entries. */
   teams: Team[]
   /** Id of the batting side, or null (no score yet, or that side has no team). */

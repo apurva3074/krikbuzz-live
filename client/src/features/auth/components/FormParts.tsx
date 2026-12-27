@@ -14,7 +14,7 @@ export function SubmitButton({ busy, busyLabel, children }: { busy: boolean; bus
       type="submit"
       disabled={busy}
       aria-busy={busy || undefined}
-      className="mt-1 inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2.5 font-semibold text-slate-950 hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-300 disabled:cursor-wait disabled:opacity-70"
+      className="mt-2 inline-flex h-13 items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 font-display text-lg font-bold tracking-wide text-slate-950 uppercase shadow-lg shadow-emerald-500/25 hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-300 disabled:cursor-wait disabled:opacity-70"
     >
       {busy && <span aria-hidden="true" className="size-4 animate-spin rounded-full border-2 border-slate-950 border-t-transparent" />}
       {busy ? busyLabel : children}

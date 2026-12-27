@@ -1,5 +1,66 @@
 @import "tailwindcss";
 
+@theme {
+  --font-display: "Barlow Condensed", "Arial Narrow", sans-serif;
+  --font-body: Barlow, "Segoe UI", Arial, sans-serif;
+
+  /* Home page palette (claudedesigns/Home, desktop-html). */
+  --color-kb-ink: #10211a;
+  --color-kb-sub: #3c4e45;
+  --color-kb-sub2: #4f6158;
+  --color-kb-paper: #f3f6f3;
+  --color-kb-rule: #d5ded8;
+  --color-kb-rule2: #e3eae5;
+  --color-kb-tab: #dfe7e2;
+  --color-kb-hover: #e9f0eb;
+  --color-kb-green: #146c43;
+  --color-kb-green-dark: #0c4a2d;
+  --color-kb-bar: #2e8b5b;
+  --color-kb-field: #1e7a4c;
+  --color-kb-field2: #1a7046;
+  --color-kb-night: #0f211a;
+  --color-kb-night2: #1b3328;
+  --color-kb-line: #2c4438;
+  --color-kb-line2: #4a6657;
+  --color-kb-line3: #5e7a6c;
+  --color-kb-mute: #b4c6bc;
+  --color-kb-mute2: #d5e1da;
+  --color-kb-yellow: #ffce1f;
+  --color-kb-yellow-hover: #ffdd5c;
+  --color-kb-yellow-deep: #6b5a10;
+  --color-kb-yellow-line: #7a6206;
+  --color-kb-red: #c4122f;
+  --color-kb-red-text: #b00f29;
+  --color-kb-online: #5bd695;
+}
+
+@keyframes slide-in {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes flip-in {
+  from {
+    transform: rotateX(-88deg);
+  }
+  to {
+    transform: none;
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 @layer base {
   html {
     color-scheme: dark;

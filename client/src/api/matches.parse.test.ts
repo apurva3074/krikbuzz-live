@@ -27,6 +27,10 @@ describe('parseMatchListResponse', () => {
       id: 'demo',
       name: 'Krikbuzz Live Demo Match',
       status: 'LIVE',
+      venue: 'Krikbuzz Oval',
+      format: 'T20',
+      startsAt: null,
+      latestResult: null,
       teams: [
         { id: 'team1', name: 'Coastal Comets', shortName: 'COM', batting: true },
         { id: 'team2', name: 'Highland Hawks', shortName: 'HAW', batting: false },
@@ -72,6 +76,47 @@ describe('parseMatchListResponse', () => {
     })
     expect(matches[0]!.teams).toEqual([])
     expect(matches[1]).toMatchObject({ battingTeamId: null, lastSeq: 39 })
+  })
+
+  it('parses the venue, format, start time and latest result', () => {
+    const [won, tied] = parseMatchListResponse({
+      matches: [
+        unscoredMatchPayload({
+          status: 'COMPLETED',
+          venue: null,
+          format: 'ODI',
+          startsAt: '2026-12-20T09:30:00.000Z',
+          latestResult: { loopNo: 1, resultType: 'WON_BY_RUNS', winnerTeamId: 'team1', margin: 12, summary: 'Coastal Comets won by 12 runs' },
+        }),
+        matchPayload({ id: 'tie', latestResult: { loopNo: 3, resultType: 'TIE', winnerTeamId: null, margin: null, summary: 'Match tied' } }),
+      ],
+    })
+    expect(won).toMatchObject({
+      venue: null,
+      format: 'ODI',
+      startsAt: '2026-12-20T09:30:00.000Z',
+      latestResult: { loopNo: 1, resultType: 'WON_BY_RUNS', winnerTeamId: 'team1', margin: 12, summary: 'Coastal Comets won by 12 runs' },
+    })
+    expect(tied!.latestResult).toEqual({ loopNo: 3, resultType: 'TIE', winnerTeamId: null, margin: null, summary: 'Match tied' })
+  })
+
+  it('rejects an unknown format, a bad start time and an inconsistent result', () => {
+    const result = { loopNo: 1, resultType: 'WON_BY_RUNS', winnerTeamId: 'team1', margin: 12, summary: 'Coastal Comets won by 12 runs' }
+    expectInvalid(() => parseMatchListResponse({ matches: [matchPayload({ format: 'T10' })] }), 'response.matches[0].format')
+    expectInvalid(() => parseMatchListResponse({ matches: [matchPayload({ startsAt: 'soon' })] }), 'response.matches[0].startsAt')
+    expectInvalid(() => parseMatchListResponse({ matches: [without(matchPayload(), 'latestResult')] }), 'response.matches[0].latestResult')
+    expectInvalid(
+      () => parseMatchListResponse({ matches: [matchPayload({ latestResult: { ...result, resultType: 'TIE' } })] }),
+      'response.matches[0].latestResult',
+    )
+    expectInvalid(
+      () => parseMatchListResponse({ matches: [matchPayload({ latestResult: { ...result, margin: null } })] }),
+      'response.matches[0].latestResult',
+    )
+    expectInvalid(
+      () => parseMatchListResponse({ matches: [matchPayload({ latestResult: { ...result, winnerTeamId: 'team9' } })] }),
+      'response.matches[0].latestResult.winnerTeamId',
+    )
   })
 
   it('accepts an empty list', () => {

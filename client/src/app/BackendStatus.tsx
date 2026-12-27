@@ -8,10 +8,12 @@ type HealthState = { kind: 'checking' } | { kind: 'online' } | { kind: 'offline'
 export interface BackendStatusProps {
   /** Injectable for tests; defaults to `GET /api/health`. */
   checkHealth?: (options: { signal: AbortSignal }) => Promise<HealthResponse>
+  /** Show only the coloured dot; the text stays for screen readers and as a tooltip. */
+  compact?: boolean
 }
 
 /** One health check on mount, cancelled on unmount (so StrictMode's remount leaves no stray request). */
-export function BackendStatus({ checkHealth = getHealth }: BackendStatusProps) {
+export function BackendStatus({ checkHealth = getHealth, compact = false }: BackendStatusProps) {
   const [state, setState] = useState<HealthState>({ kind: 'checking' })
 
   useEffect(() => {
@@ -30,10 +32,10 @@ export function BackendStatus({ checkHealth = getHealth }: BackendStatusProps) {
 
   return (
     <div role="status" aria-live="polite">
-      {state.kind === 'checking' && <StatusBadge tone="neutral">Checking server…</StatusBadge>}
-      {state.kind === 'online' && <StatusBadge tone="positive">Server online</StatusBadge>}
+      {state.kind === 'checking' && <StatusBadge tone="neutral" compact={compact}>Checking server…</StatusBadge>}
+      {state.kind === 'online' && <StatusBadge tone="positive" compact={compact}>Server online</StatusBadge>}
       {state.kind === 'offline' && (
-        <StatusBadge tone="negative" title={state.reason}>
+        <StatusBadge tone="negative" compact={compact} title={state.reason}>
           Server unreachable
         </StatusBadge>
       )}
