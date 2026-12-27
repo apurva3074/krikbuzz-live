@@ -31,6 +31,16 @@ export interface MatchResultSummary {
   /** Runs (WON_BY_RUNS) or wickets in hand (WON_BY_WICKETS); null for a TIE. */
   margin: number | null;
   summary: string;
+  /** Each side's final innings total in that loop (team 1 batted first). */
+  team1: InningsTotal;
+  team2: InningsTotal;
+}
+
+/** An innings total as MatchResult stores it. */
+export interface InningsTotal {
+  runs: number;
+  wickets: number;
+  legalBalls: number;
 }
 
 /** One entry of the list. Score fields are null for a match without a MatchState row. */
@@ -98,6 +108,12 @@ interface MatchRow {
   resultWinnerTeamId: string | null;
   resultMargin: number | null;
   resultSummary: string | null;
+  resultTeam1Runs: number | null;
+  resultTeam1Wickets: number | null;
+  resultTeam1LegalBalls: number | null;
+  resultTeam2Runs: number | null;
+  resultTeam2Wickets: number | null;
+  resultTeam2LegalBalls: number | null;
 }
 
 /** Runs per over (six legal balls), rounded to 2 decimals; 0 before the first legal ball. */
@@ -143,6 +159,8 @@ export function toMatchSummary(row: MatchRow): MatchSummary {
             winnerTeamId: row.resultWinnerTeamId,
             margin: row.resultMargin,
             summary: row.resultSummary!,
+            team1: { runs: row.resultTeam1Runs!, wickets: row.resultTeam1Wickets!, legalBalls: row.resultTeam1LegalBalls! },
+            team2: { runs: row.resultTeam2Runs!, wickets: row.resultTeam2Wickets!, legalBalls: row.resultTeam2LegalBalls! },
           },
   };
 }
@@ -160,14 +178,17 @@ export function createMatchCatalog(db: MatchCatalogDatabase): MatchCatalog {
           s."innings", s."runs", s."wickets", s."legalBalls", s."lastSeq",
           r."loopNo" AS "resultLoopNo", r."resultType"::text AS "resultType",
           r."winnerTeamId" AS "resultWinnerTeamId", r."margin" AS "resultMargin",
-          r."summary" AS "resultSummary"
+          r."summary" AS "resultSummary",
+          r."team1Runs" AS "resultTeam1Runs", r."team1Wickets" AS "resultTeam1Wickets", r."team1LegalBalls" AS "resultTeam1LegalBalls",
+          r."team2Runs" AS "resultTeam2Runs", r."team2Wickets" AS "resultTeam2Wickets", r."team2LegalBalls" AS "resultTeam2LegalBalls"
         FROM "Match" m
         LEFT JOIN "MatchState" s ON s."matchId" = m."id"
         LEFT JOIN "Team" t1 ON t1."id" = m."team1Id"
         LEFT JOIN "Team" t2 ON t2."id" = m."team2Id"
         -- Latest result only: one primary-key index lookup per match.
         LEFT JOIN LATERAL (
-          SELECT "loopNo", "resultType", "winnerTeamId", "margin", "summary"
+          SELECT "loopNo", "resultType", "winnerTeamId", "margin", "summary",
+            "team1Runs", "team1Wickets", "team1LegalBalls", "team2Runs", "team2Wickets", "team2LegalBalls"
           FROM "MatchResult"
           WHERE "matchId" = m."id"
           ORDER BY "loopNo" DESC

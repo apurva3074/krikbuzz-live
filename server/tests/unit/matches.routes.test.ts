@@ -165,7 +165,28 @@ describe("match summaries", () => {
   const state = { innings: 2, runs: 77, wickets: 3, legalBalls: 50, lastSeq: 120 };
   const noState = { innings: null, runs: null, wickets: null, legalBalls: null, lastSeq: null };
   const details = { venue: "Krikbuzz Oval", format: "T20", startsAt: null };
-  const noResult = { resultLoopNo: null, resultType: null, resultWinnerTeamId: null, resultMargin: null, resultSummary: null };
+  const noResult = {
+    resultLoopNo: null,
+    resultType: null,
+    resultWinnerTeamId: null,
+    resultMargin: null,
+    resultSummary: null,
+    resultTeam1Runs: null,
+    resultTeam1Wickets: null,
+    resultTeam1LegalBalls: null,
+    resultTeam2Runs: null,
+    resultTeam2Wickets: null,
+    resultTeam2LegalBalls: null,
+  };
+  const totals = {
+    resultTeam1Runs: 118,
+    resultTeam1Wickets: 7,
+    resultTeam1LegalBalls: 60,
+    resultTeam2Runs: 121,
+    resultTeam2Wickets: 6,
+    resultTeam2LegalBalls: 57,
+  };
+  const expectedTotals = { team1: { runs: 118, wickets: 7, legalBalls: 60 }, team2: { runs: 121, wickets: 6, legalBalls: 57 } };
   const row = { id: "m", name: "M", status: "LIVE", ...details, ...teams, ...state, ...noResult };
 
   it("maps persisted columns and derives the run rate (runs per six legal balls, 2 decimals)", () => {
@@ -217,6 +238,7 @@ describe("match summaries", () => {
       resultWinnerTeamId: "team2",
       resultMargin: 4,
       resultSummary: "Highland Hawks won by 4 wickets",
+      ...totals,
     });
     expect(won.startsAt).toBe("2026-12-31T14:00:00.000Z");
     expect(won.latestResult).toEqual({
@@ -225,9 +247,10 @@ describe("match summaries", () => {
       winnerTeamId: "team2",
       margin: 4,
       summary: "Highland Hawks won by 4 wickets",
+      ...expectedTotals,
     });
-    const tie = toMatchSummary({ ...row, resultLoopNo: 1, resultType: "TIE", resultSummary: "Match tied" });
-    expect(tie.latestResult).toEqual({ loopNo: 1, resultType: "TIE", winnerTeamId: null, margin: null, summary: "Match tied" });
+    const tie = toMatchSummary({ ...row, resultLoopNo: 1, resultType: "TIE", resultSummary: "Match tied", ...totals });
+    expect(tie.latestResult).toEqual({ loopNo: 1, resultType: "TIE", winnerTeamId: null, margin: null, summary: "Match tied", ...expectedTotals });
   });
 
   it("lists no teams for a match without them, and only the side that exists for a partial one", () => {

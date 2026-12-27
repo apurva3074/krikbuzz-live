@@ -123,7 +123,15 @@ describe("match details and results (PostgreSQL)", () => {
       venue: "Harbour Park",
       format: "ODI",
       startsAt: "2026-12-31T14:00:00.000Z",
-      latestResult: { loopNo: 2, resultType: "WON_BY_WICKETS", winnerTeamId: "team2", margin: 4, summary: "Highland Hawks won by 4 wickets" },
+      latestResult: {
+        loopNo: 2,
+        resultType: "WON_BY_WICKETS",
+        winnerTeamId: "team2",
+        margin: 4,
+        summary: "Highland Hawks won by 4 wickets",
+        team1: { runs: 150, wickets: 6, legalBalls: 120 },
+        team2: { runs: 151, wickets: 6, legalBalls: 110 },
+      },
     });
   });
 

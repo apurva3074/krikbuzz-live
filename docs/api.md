@@ -47,7 +47,9 @@ Every match, oldest first (then by id), read in **one** SQL statement
         "resultType": "WON_BY_WICKETS",
         "winnerTeamId": "team2",
         "margin": 4,
-        "summary": "Highland Hawks won by 4 wickets"
+        "summary": "Highland Hawks won by 4 wickets",
+        "team1": { "runs": 118, "wickets": 7, "legalBalls": 60 },
+        "team2": { "runs": 121, "wickets": 6, "legalBalls": 57 }
       }
     }
   ]
@@ -62,7 +64,7 @@ Every match, oldest first (then by id), read in **one** SQL statement
 | `teams[].batting`, `battingTeamId` | the side batting in the **current innings**, from `MatchState.innings`: team 1 bats in odd innings (1, 3, …), team 2 in even ones (the rule the simulator's roster and the schema use). `battingTeamId` is that side's id, or `null` without a `MatchState` or when that side has no team |
 | `innings`, `runs`, `wickets`, `legalBalls`, `lastSeq` | `MatchState`: the persisted live innings state (`lastSeq` = seq of the latest persisted ball, `0` before the first) |
 | `runRate` | derived: `runs × 6 / legalBalls`, rounded to 2 decimals; `0` before the first legal ball |
-| `latestResult` | the `MatchResult` with the highest `loopNo`, or `null` before any has completed. Each loop of the demo match is a whole match, so while a loop is live this is the **previous** loop's result. `resultType` is `WON_BY_RUNS`, `WON_BY_WICKETS` or `TIE`; `winnerTeamId` and `margin` (runs, or wickets in hand) are `null` exactly for a `TIE` |
+| `latestResult` | the `MatchResult` with the highest `loopNo`, or `null` before any has completed. Each loop of the demo match is a whole match, so while a loop is live this is the **previous** loop's result. `resultType` is `WON_BY_RUNS`, `WON_BY_WICKETS` or `TIE`; `winnerTeamId` and `margin` (runs, or wickets in hand) are `null` exactly for a `TIE`; `team1` and `team2` are each side's final innings total (`runs`, `wickets`, `legalBalls`) in that loop |
 
 A match without a `MatchState` row has `null` for `innings`, `runs`,
 `wickets`, `legalBalls`, `runRate`, `lastSeq` and `battingTeamId` (never
