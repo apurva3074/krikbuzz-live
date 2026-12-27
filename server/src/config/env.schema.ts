@@ -175,6 +175,27 @@ export const envSchema = z.object({
       .max(15, { error: "must be between 10 and 15" })
       .default(12),
   ),
+
+  // AI features (src/modules/ai, docs/ai.md): ball commentary, chat
+  // moderation and Ask the Match. The provider is Anthropic (Claude).
+  // AI_PROVIDER: "anthropic" (needs ANTHROPIC_API_KEY), "fake" (canned
+  // offline answers, for local development) or "off". When unset it is
+  // "anthropic" if ANTHROPIC_API_KEY is set, otherwise "off". With "off",
+  // no commentary is written, chat is not moderated and /ask answers 503.
+  AI_PROVIDER: optional(
+    z.enum(["anthropic", "fake", "off"], { error: 'must be one of "anthropic", "fake", "off"' }).optional(),
+  ),
+  // Never logged or echoed in errors.
+  ANTHROPIC_API_KEY: optional(z.string().min(1).optional()),
+  // Claude model id for every AI feature.
+  AI_MODEL: optional(z.string().regex(/^[a-z0-9][a-z0-9.-]{1,99}$/, { error: "must be a model id such as claude-opus-5-6" }).default("claude-opus-5-6")),
+  // Per-attempt request timeout and SDK retries (on connection errors,
+  // 408/409/429 and 5xx). A single AI call can take up to
+  // AI_TIMEOUT_MS * (AI_MAX_RETRIES + 1); chat moderation has its own
+  // shorter overall deadline (AI_MODERATION_DEADLINE_MS).
+  AI_TIMEOUT_MS: integerSetting(1_000, 120_000, 20_000),
+  AI_MAX_RETRIES: integerSetting(0, 5, 2),
+  AI_MODERATION_DEADLINE_MS: integerSetting(1_000, 60_000, 10_000),
 }).superRefine((env, ctx) => {
   // Relations are only meaningful once every value is valid on its own.
   if (ctx.issues.length > 0) return;
@@ -189,6 +210,9 @@ export const envSchema = z.object({
   atMost("WS_MAX_CONNECTIONS_PER_IP", "WS_MAX_CONNECTIONS");
   atMost("WS_MAX_UNAUTHENTICATED_PER_IP", "WS_MAX_CONNECTIONS_PER_IP");
   atMost("WS_MAX_UNAUTHENTICATED_PER_IP", "WS_MAX_UNAUTHENTICATED");
+  if (env.AI_PROVIDER === "anthropic" && env.ANTHROPIC_API_KEY === undefined) {
+    ctx.addIssue({ code: "custom", path: ["ANTHROPIC_API_KEY"], message: 'is required when AI_PROVIDER is "anthropic"' });
+  }
   // Production never accepts arbitrary browser origins.
   if (env.NODE_ENV === "production" && env.WS_ALLOWED_ORIGINS === undefined) {
     ctx.addIssue({ code: "custom", path: ["WS_ALLOWED_ORIGINS"], message: "is required in production" });

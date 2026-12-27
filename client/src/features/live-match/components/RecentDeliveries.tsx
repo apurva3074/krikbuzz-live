@@ -3,6 +3,8 @@ import { deliveryMark, deliveryMatchup, deliveryNumber, deliveryResult, dismissa
 
 /** Overs shown; the live state keeps more deliveries than fit comfortably. */
 export const RECENT_OVERS_SHOWN = 4
+/** Commentary lines shown, newest first. */
+export const COMMENTARY_LINES_SHOWN = 6
 
 const CHIP_CLASSES: Record<DeliveryKind, string> = {
   wicket: 'border-rose-500 bg-rose-600 text-white',
@@ -14,14 +16,21 @@ const CHIP_CLASSES: Record<DeliveryKind, string> = {
 
 export interface RecentDeliveriesProps {
   balls: readonly BallEvent[]
+  /** AI commentary lines by ball seq (optional; balls without one show none). */
+  commentary?: ReadonlyMap<number, string>
 }
 
 /**
  * The latest deliveries from the live state, oldest first, grouped by over.
  * Every mark and line is derived from the ball events themselves.
  */
-export function RecentDeliveries({ balls }: RecentDeliveriesProps) {
+export function RecentDeliveries({ balls, commentary }: RecentDeliveriesProps) {
   const groups = groupByOver(balls).slice(-RECENT_OVERS_SHOWN)
+  // Only lines for balls on screen, newest first: every line sits next to its own delivery.
+  const commented = balls
+    .filter((ball) => commentary?.has(ball.seq))
+    .slice(-COMMENTARY_LINES_SHOWN)
+    .reverse()
   const latest = balls.at(-1)
   const showInnings = new Set(groups.map((group) => `${group.loopNo}-${group.innings}`)).size > 1
 
@@ -69,6 +78,22 @@ export function RecentDeliveries({ balls }: RecentDeliveriesProps) {
               </li>
             ))}
           </ol>
+
+          {commented.length > 0 && (
+            <div className="flex flex-col gap-2 border-t border-slate-800 pt-3">
+              <h4 className="text-xs font-semibold tracking-wide text-slate-400 uppercase">
+                Commentary <span className="font-normal tracking-normal normal-case text-slate-500">· AI-written</span>
+              </h4>
+              <ol aria-label="Ball-by-ball commentary" className="flex flex-col gap-1.5">
+                {commented.map((ball) => (
+                  <li key={ball.seq} className="flex gap-3 text-sm">
+                    <span className="w-10 shrink-0 font-mono text-slate-500">{deliveryNumber(ball)}</span>
+                    <span className="text-slate-200">{commentary!.get(ball.seq)}</span>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
         </>
       )}
     </section>

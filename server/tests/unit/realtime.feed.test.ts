@@ -1635,3 +1635,51 @@ describe("chat notifications", () => {
     expect(sink.closedWith).toBeNull();
   });
 });
+
+describe("commentary notifications", () => {
+  const line = (ballSeq: number, matchId = "demo") => ({ matchId, ballSeq, text: `What a ball, number ${ballSeq}` });
+
+  it("sends commentary lines to live subscribers without a database read or moving the ball cursor", async () => {
+    store.commit(6);
+    const sink = new FakeSink();
+    const sub = manager.subscribe({ matchId: "demo", since: null, sink });
+    await flush();
+    const reads = store.deliveryCalls.length + store.snapshotCalls;
+
+    manager.onCommentaryNotification(line(5));
+    manager.onCommentaryNotification(line(6));
+    await flush();
+    expect(sink.messages.filter((m) => m.type === "commentary")).toEqual([
+      { type: "commentary", ...line(5) },
+      { type: "commentary", ...line(6) },
+    ]);
+    expect(store.deliveryCalls.length + store.snapshotCalls).toBe(reads);
+    expect(sub.lastSentSeq).toBe(6);
+
+    await commitAndNotify(2);
+    expect(sink.balls()).toEqual([7, 8]);
+  });
+
+  it("ignores commentary for matches without a feed, and invalid lines", async () => {
+    store.commit(6);
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: null, sink });
+    await flush();
+    manager.onCommentaryNotification(line(1, "other"));
+    manager.onCommentaryNotification({ ...line(2), ballSeq: 0 });
+    manager.onCommentaryNotification({ ...line(3), text: "" });
+    await flush();
+    expect(sink.types()).toEqual(["ready"]);
+  });
+
+  it("a burst of commentary never delays or reorders ball delivery", async () => {
+    store.commit(6);
+    const sink = new FakeSink();
+    manager.subscribe({ matchId: "demo", since: null, sink });
+    await flush();
+    for (let seq = 1; seq <= 30; seq += 1) manager.onCommentaryNotification(line(seq));
+    await commitAndNotify(3);
+    expect(sink.balls()).toEqual([7, 8, 9]);
+    expect(sink.closedWith).toBeNull();
+  });
+});

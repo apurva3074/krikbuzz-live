@@ -63,8 +63,10 @@ A client *may* send, once, at any time:
 All are JSON text frames: `ready`, `resumed` and `ball` (exact fields in
 `realtime.messages.ts`), plus, once the connection is live, `leaderboard` (the
 prediction leaderboard after a settlement — see docs/api.md "Predictions and
-leaderboard") and `chat` (one committed chat message with its own gap-free
-per-match `message.seq` — see docs/api.md "Match chat"). Neither is a
+leaderboard"), `chat` (one committed chat message with its own gap-free
+per-match `message.seq` — see docs/api.md "Match chat") and `commentary`
+(one AI commentary line for ball `ballSeq`, sent after that ball — see
+docs/ai.md). None of these is a
 delivery: they do not move the ball cursor and are not replayed; clients
 recover them over REST after reconnecting. Clients still send nothing but
 the optional `auth` message: chat messages are sent with

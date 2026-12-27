@@ -551,3 +551,38 @@ describe("player names in REST ball events", () => {
     });
   });
 });
+
+describe("commentary in the REST ball history", () => {
+  it("each ball carries its commentary line or null, read once per page", async () => {
+    store.balls = HISTORY.slice(0, 1_200);
+    const ranges: [number, number][] = [];
+    const commentary = {
+      loadCommentaryRange: vi.fn(async (_matchId: string, from: number, to: number) => {
+        ranges.push([from, to]);
+        return new Map([
+          [2, "Driven for four."],
+          [1_100, "Edged behind!"],
+        ]);
+      }),
+    };
+    const res = await request(app({ commentary })).get(`/api/matches/${MATCH_ID}/balls`);
+    expect(res.status).toBe(200);
+    expect(res.body.balls[0].commentary).toBeNull();
+    expect(res.body.balls[1].commentary).toBe("Driven for four.");
+    expect(res.body.balls[1_099].commentary).toBe("Edged behind!");
+    expect(ranges).toEqual([
+      [1, MAX_DELIVERY_PAGE_SIZE],
+      [MAX_DELIVERY_PAGE_SIZE + 1, 1_200],
+    ]);
+  });
+
+  it("a failed commentary read leaves every line null instead of failing the history", async () => {
+    store.balls = HISTORY.slice(0, 5);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const commentary = { loadCommentaryRange: vi.fn(async () => Promise.reject(new Error("db down"))) };
+    const res = await request(app({ commentary })).get(`/api/matches/${MATCH_ID}/balls`);
+    expect(res.status).toBe(200);
+    expect(res.body.balls.map((b: { commentary: unknown }) => b.commentary)).toEqual([null, null, null, null, null]);
+    errors.mockRestore();
+  });
+});

@@ -149,7 +149,7 @@ describe("GET /api/matches/:id/balls (PostgreSQL)", () => {
     const res = await request(createApp()).get("/api/matches/balls-it/balls");
     expect(res.status).toBe(200);
     expect(res.body.balls.map((b: { seq: number }) => b.seq)).toEqual(range(1, 1_200));
-    expect(res.body.balls[0]).toEqual(toBallEvent(LONG.deliveries[0]!, NAMES)); // with the players' names
+    expect(res.body.balls[0]).toEqual({ ...toBallEvent(LONG.deliveries[0]!, NAMES), commentary: null }); // with the players' names, no commentary yet
   });
 
   it("returns only the balls after since", async () => {

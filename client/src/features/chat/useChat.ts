@@ -28,6 +28,11 @@ export function sendErrorMessage(error: unknown): string {
   switch (error.code) {
     case 'DUPLICATE_MESSAGE':
       return 'You just sent that message.'
+    case 'MESSAGE_REJECTED':
+      // The moderator's reason, written for the sender (the message was not posted).
+      return `Message not posted: ${error.message}`
+    case 'MODERATION_UNAVAILABLE':
+      return 'Messages cannot be checked right now. Please try again shortly.'
     case 'MATCH_NOT_LIVE':
       return 'Chat is open only while the match is live.'
     case 'UNAUTHENTICATED':

@@ -11,6 +11,8 @@ export interface LiveSessionPanelProps {
   match: Match
   snapshot: LiveSessionSnapshot | null
   onRetry: () => void
+  /** AI commentary lines by ball seq, shown in the recent deliveries. */
+  commentary?: ReadonlyMap<number, string>
 }
 
 function Notice({ tone, children }: { tone: 'warning' | 'muted'; children: ReactNode }) {
@@ -22,7 +24,7 @@ function Notice({ tone, children }: { tone: 'warning' | 'muted'; children: React
  * deliveries, all read from the session's live state. Before the first
  * snapshot, the match summary provides the identity (never a score).
  */
-export function LiveSessionPanel({ match, snapshot, onRetry }: LiveSessionPanelProps) {
+export function LiveSessionPanel({ match, snapshot, onRetry, commentary }: LiveSessionPanelProps) {
   const state = snapshot?.state ?? null
   const live = state?.live.phase === 'live' ? state.live.live : null
   const teams = live?.match.teams ?? match.teams
@@ -73,7 +75,7 @@ export function LiveSessionPanel({ match, snapshot, onRetry }: LiveSessionPanelP
             <BattingCard crease={live.crease} names={live.playerNames} />
             <BowlingCard crease={live.crease} names={live.playerNames} />
           </div>
-          <RecentDeliveries balls={live.recentBalls} />
+          <RecentDeliveries balls={live.recentBalls} commentary={commentary} />
         </>
       )}
     </section>

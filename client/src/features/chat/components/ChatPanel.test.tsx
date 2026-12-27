@@ -181,6 +181,11 @@ describe('ChatPanel: sending', () => {
   it.each([
     [new ApiError({ kind: 'http', status: 429, code: 'TOO_MANY_REQUESTS', message: 'x', retryable: true, retryAfterMs: 4_000 }), "You're sending messages too quickly. Try again in 4 seconds."],
     [new ApiError({ kind: 'http', status: 409, code: 'DUPLICATE_MESSAGE', message: 'x', retryable: false }), 'You just sent that message.'],
+    [
+      new ApiError({ kind: 'http', status: 422, code: 'MESSAGE_REJECTED', message: "Please don't insult other fans.", retryable: false }),
+      "Message not posted: Please don't insult other fans.",
+    ],
+    [new ApiError({ kind: 'http', status: 503, code: 'MODERATION_UNAVAILABLE', message: 'x', retryable: true }), 'Messages cannot be checked right now. Please try again shortly.'],
     [new ApiError({ kind: 'network', message: 'x', retryable: true }), 'Could not reach the server. Check your connection and try again.'],
   ])('keeps the text and explains a refusal: %s', async (error, message) => {
     const fake = fakeChatApi([])

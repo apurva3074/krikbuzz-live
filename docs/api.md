@@ -84,8 +84,15 @@ briefly unavailable (the ball itself is never delayed or dropped for a
 name). Names are loaded with one batched, cached query per page, never one
 query per ball.
 
+Each ball in this history also carries `commentary`: its AI commentary line
+(see [ai.md](ai.md)), or `null` when it has none yet. Lines are written a few
+seconds after their ball, so a recent ball may still be `null`. They are read
+with one query per page and, like names, are display-only: a failed read
+leaves them `null` instead of failing the history. (The WebSocket's `ball`
+events do not carry it; lines arrive there as separate `commentary` events.)
+
 ```json
-{ "balls": [ { "type": "ball", "matchId": "demo", "seq": 1, "...": "..." } ] }
+{ "balls": [ { "type": "ball", "matchId": "demo", "seq": 1, "...": "...", "commentary": "Driven through the covers for four!" } ] }
 ```
 
 | Input | Result |
@@ -299,7 +306,15 @@ breaks and no other control characters.
 | unknown match | `404 NOT_FOUND` |
 | the match is not `LIVE` | `409 MATCH_NOT_LIVE` |
 | the same user sent the same text in this match within 30 s | `409 DUPLICATE_MESSAGE` |
+| rejected by AI moderation | `422 MESSAGE_REJECTED`; `error.message` is the reason, written for the sender; `error.details.category` (e.g. `harassment`) |
+| moderation could not run in time | `503 MODERATION_UNAVAILABLE` with `Retry-After: 5` (nothing is saved) |
 | more than 5 messages in 10 s or 30 in a minute (per user) | `429 TOO_MANY_REQUESTS` with `Retry-After` |
+
+**AI moderation.** Every message is checked by AI *before* it is saved
+(order: rate limit, moderation, then the send). A rejected message is never
+stored or broadcast and still counts against the rate limit; if moderation is
+unavailable the send fails closed with `503` (and does not count). With
+`AI_PROVIDER=off` messages are not moderated. See [ai.md](ai.md).
 
 **Ordering and delivery.** One READ COMMITTED transaction takes
 `pg_advisory_xact_lock` on the match's chat key (only chat writes of that
@@ -339,3 +354,40 @@ existing socket. It does not move the ball cursor and is not replayed. A
 subscriber that is catching up, or whose send queue is full, does not get it:
 clients keep the highest contiguous `seq` and, on a gap or after every
 (re)connection, fetch `GET …/chat?after=<seq>` (repeating while `hasMore`).
+
+## Ask the Match
+
+### `POST /api/matches/:id/ask`
+
+Authenticated. Body `{ "question": "How many runs do they need?" }`
+(whitespace collapsed, then 3–300 characters, no control characters).
+
+The server's stats service computes the match's facts from persisted data
+(score, overs, run rates, every batter's and bowler's figures, extras, fall of
+wickets, partnership, target and required rate, the latest result). The AI
+only phrases an answer from those facts; then every number in the answer
+(digits and number words) is checked against the fact values and the
+question. An answer that fails the check is never returned. See
+[ai.md](ai.md).
+
+| Condition | Response |
+|---|---|
+| answered | `200 { "answered": true, "answer", "facts": [{ key, label, value }], "asOfSeq" }` (`facts`: the facts the answer used) |
+| the data can't answer it | `200 { "answered": false, "reason": "UNANSWERABLE", "answer": <fixed refusal text>, "asOfSeq" }` |
+| the answer had a number not in the facts | `200 { "answered": false, "reason": "UNVERIFIED", ... }` |
+| the match has no live data yet | `200 { "answered": false, "reason": "NO_DATA", "asOfSeq": null, ... }` |
+| invalid question or match id | `400 VALIDATION_ERROR` |
+| no / invalid / expired token | `401 UNAUTHENTICATED` |
+| unknown match | `404 NOT_FOUND` |
+| more than 5 questions a minute or 30 an hour (per user) | `429 TOO_MANY_REQUESTS` with `Retry-After` |
+| no AI configured, or it did not answer | `503 AI_UNAVAILABLE` with `Retry-After: 5` |
+
+`asOfSeq` is the `MatchState.lastSeq` the facts were computed at.
+
+### WebSocket `commentary` message
+
+`{ "type": "commentary", matchId, ballSeq, text }`: the AI commentary line of
+ball `ballSeq`, sent when it is stored (after the ball's own `ball` event).
+Like `chat`, it goes only to LIVE subscribers, does not move the ball cursor
+and is not replayed: clients recover missed lines from
+`GET /api/matches/:id/balls` (each ball's `commentary`).

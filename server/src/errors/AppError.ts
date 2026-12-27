@@ -21,6 +21,9 @@ export type ErrorCode =
   | "PREDICTION_NOT_OPEN"
   | "MATCH_NOT_LIVE"
   | "DUPLICATE_MESSAGE"
+  | "MESSAGE_REJECTED"
+  | "MODERATION_UNAVAILABLE"
+  | "AI_UNAVAILABLE"
   | "INTERNAL_ERROR";
 
 /** Shape of every error response body: `{ error: { code, message, details? } }`. */

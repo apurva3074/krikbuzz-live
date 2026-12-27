@@ -45,6 +45,10 @@ describe("parseEnv", () => {
       DATABASE_POOL_SIZE: 10,
       DATABASE_POOL_TIMEOUT_SECONDS: 10,
       SIMULATOR_DATABASE_POOL_SIZE: 3,
+      AI_MODEL: "claude-opus-5-6",
+      AI_TIMEOUT_MS: 20_000,
+      AI_MAX_RETRIES: 2,
+      AI_MODERATION_DEADLINE_MS: 10_000,
     });
   });
 

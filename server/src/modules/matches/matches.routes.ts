@@ -18,7 +18,10 @@
  *
  * Ball events carry player names (strikerName, nonStrikerName, bowlerName,
  * playerOutName) from `players`: one batched, cached lookup per page, never
- * one query per ball.
+ * one query per ball. In this history (not on the WebSocket's `ball` events)
+ * each ball also carries `commentary`: its AI commentary line, or null when
+ * it has none (yet). Lines are read with one query per page; like names they
+ * are display-only, so a failed read leaves them null instead of failing.
  */
 import type { Request, RequestHandler, Response } from "express";
 import { Router } from "express";
@@ -34,6 +37,7 @@ import { INT4_MAX } from "../simulator/simulator.innings.js";
 import { SimulatorCommandError, type SimulatorCommands } from "../simulator/simulator.orchestrator.js";
 import { MAX_DELIVERY_PAGE_SIZE, type SimulatorRepository } from "../simulator/simulator.repository.js";
 import { NO_PLAYER_DIRECTORY, type PlayerDirectory } from "../teams/players.directory.js";
+import { NO_COMMENTARY, type CommentaryStore } from "../commentary/commentary.repository.js";
 import type { MatchCatalog } from "./matches.catalog.js";
 
 /** Same bound as the WebSocket's matchId (realtime.gateway.ts MAX_MATCH_ID_LENGTH). */
@@ -52,6 +56,8 @@ export interface MatchesRouterDeps {
   maxConcurrentHistoryReads?: number;
   /** Player names for ball events (default: none, every name null). */
   players?: PlayerDirectory;
+  /** Commentary lines for the ball history (default: none, every `commentary` null). */
+  commentary?: Pick<CommentaryStore, "loadCommentaryRange">;
 }
 
 const unavailable = (code: "SERVICE_UNAVAILABLE" | "SIMULATOR_UNAVAILABLE", message: string) =>
@@ -113,9 +119,16 @@ async function send(res: Response, chunk: string): Promise<void> {
   if (!res.write(chunk)) await drained(res);
 }
 
-/** A page as JSON array elements, each validated by toBallEvent (throws on a malformed ball). */
-function serializePage(page: readonly Delivery[], leadingComma: boolean, players: PlayerDirectory): string {
-  return page.map((delivery, i) => (leadingComma || i > 0 ? "," : "") + JSON.stringify(toBallEvent(delivery, players))).join("");
+/** A page as JSON array elements, each validated by toBallEvent (throws on a malformed ball), with its commentary. */
+function serializePage(page: HistoryPage, leadingComma: boolean, players: PlayerDirectory): string {
+  return page.deliveries
+    .map((delivery, i) => (leadingComma || i > 0 ? "," : "") + JSON.stringify({ ...toBallEvent(delivery, players), commentary: page.commentary.get(delivery.seq) ?? null }))
+    .join("");
+}
+
+interface HistoryPage {
+  deliveries: Delivery[];
+  commentary: Map<number, string>;
 }
 
 class HistoryGapError extends Error {
@@ -129,6 +142,7 @@ export function createMatchesRouter(deps: MatchesRouterDeps): Router {
   const router = Router();
   const maxHistoryReads = deps.maxConcurrentHistoryReads ?? DEFAULT_MAX_CONCURRENT_HISTORY_READS;
   const players = deps.players ?? NO_PLAYER_DIRECTORY;
+  const commentary = deps.commentary ?? NO_COMMENTARY;
   if (!Number.isInteger(maxHistoryReads) || maxHistoryReads < 1) {
     throw new RangeError("maxConcurrentHistoryReads must be a positive integer");
   }
@@ -145,7 +159,7 @@ export function createMatchesRouter(deps: MatchesRouterDeps): Router {
   });
 
   /** Reads one page after `after`, checking it continues the history without a gap. */
-  async function readPage(matchId: string, after: number): Promise<Delivery[]> {
+  async function readPage(matchId: string, after: number): Promise<HistoryPage> {
     let page: Delivery[];
     try {
       page = await deps.store.loadDeliveriesAfter(matchId, after, MAX_DELIVERY_PAGE_SIZE);
@@ -159,7 +173,15 @@ export function createMatchesRouter(deps: MatchesRouterDeps): Router {
       expected += 1;
     }
     await players.ensure(page); // never throws: unknown names stay null
-    return page;
+    let lines = new Map<number, string>();
+    if (page.length > 0) {
+      try {
+        lines = await commentary.loadCommentaryRange(matchId, page[0]!.seq, page.at(-1)!.seq);
+      } catch (error) {
+        console.error(`[matches] commentary of ${matchId} could not be read (${error instanceof Error ? error.name : "unknown error"}); sent as null`);
+      }
+    }
+    return { deliveries: page, commentary: lines };
   }
 
   const balls: RequestHandler = async (req: Request, res: Response) => {
@@ -180,14 +202,14 @@ export function createMatchesRouter(deps: MatchesRouterDeps): Router {
       // its failure is an ordinary error response.
       let page = await readPage(matchId, since);
       let chunk = serializePage(page, false, players);
-      let sentAny = page.length > 0;
+      let sentAny = page.deliveries.length > 0;
       res.status(200).type("application/json");
       try {
         await send(res, `{"balls":[${chunk}`);
-        while (page.length === MAX_DELIVERY_PAGE_SIZE) {
-          page = await readPage(matchId, page.at(-1)!.seq);
+        while (page.deliveries.length === MAX_DELIVERY_PAGE_SIZE) {
+          page = await readPage(matchId, page.deliveries.at(-1)!.seq);
           chunk = serializePage(page, sentAny, players);
-          sentAny ||= page.length > 0;
+          sentAny ||= page.deliveries.length > 0;
           if (chunk.length > 0) await send(res, chunk);
         }
         if (res.destroyed) throw new Error(DISCONNECTED);

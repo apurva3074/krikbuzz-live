@@ -1,6 +1,6 @@
 import { type ReactNode, useState } from 'react'
 import type { Match } from '../../../api/types/match'
-import { LiveSessionPanel } from '../components/LiveSessionPanel'
+import { CommentatedSessionPanel } from '../../commentary/CommentatedSessionPanel'
 import { MatchPicker } from '../components/MatchPicker'
 import type { ChatListener, LeaderboardListener, LiveSessionFactory, LiveSessionSnapshot } from '../hooks/liveSessionStore'
 import { createLiveMatchSession, useLiveMatchSession } from '../hooks/useLiveMatchSession'
@@ -54,7 +54,7 @@ export function LiveMatchPage({ loadMatches, createSession = createLiveMatchSess
 
   const matches = state.kind === 'loaded' ? state.matches : []
   const selected = chosenId === null ? (matches.find((match) => match.status === 'LIVE') ?? null) : (matches.find((match) => match.id === chosenId) ?? null)
-  const { snapshot, retry, subscribeLeaderboard, subscribeChat } = useLiveMatchSession(selected, createSession)
+  const { snapshot, retry, subscribeLeaderboard, subscribeChat, subscribeCommentary } = useLiveMatchSession(selected, createSession)
 
   if (state.kind === 'loading') return <p className="text-slate-400">Loading matches…</p>
 
@@ -89,7 +89,7 @@ export function LiveMatchPage({ loadMatches, createSession = createLiveMatchSess
         <p className="text-slate-400">Select a match to follow it live.</p>
       ) : (
         <div className="flex min-w-0 flex-col gap-6">
-          <LiveSessionPanel match={selected} snapshot={snapshot} onRetry={retry} />
+          <CommentatedSessionPanel key={selected.id} match={selected} snapshot={snapshot} onRetry={retry} subscribeCommentary={subscribeCommentary} />
           {renderMatchExtras?.({ match: selected, snapshot, subscribeLeaderboard, subscribeChat })}
         </div>
       )}

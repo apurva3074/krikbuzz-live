@@ -15,6 +15,8 @@ import { ProfilePage } from './features/profile/ProfilePage'
 import type { AuthStore } from './features/auth/authStore'
 import type { ChatApi } from './features/chat/chat.api'
 import { ChatPanel } from './features/chat/components/ChatPanel'
+import type { AskApi } from './features/ask/ask.api'
+import { AskMatchPanel } from './features/ask/components/AskMatchPanel'
 
 export interface AppProps {
   /** Injectable for tests; defaults to the real store on localStorage. */
@@ -27,6 +29,8 @@ export interface AppProps {
   chatApi?: ChatApi
   /** Injectable for tests; defaults to the real admin API. */
   adminApi?: AdminApi
+  /** Injectable for tests; defaults to the real Ask the Match API. */
+  askApi?: AskApi
 }
 
 type ShellProps = Omit<AppProps, 'authStore'>
@@ -52,7 +56,7 @@ function pageRoute(route: Route): Route {
   return route.page === 'login' || route.page === 'signup' ? parseRoute(destinationHash(route.next)) : route
 }
 
-function Shell({ createSession, predictionsApi, chatApi, adminApi }: ShellProps) {
+function Shell({ createSession, predictionsApi, chatApi, adminApi, askApi }: ShellProps) {
   const route = useRoute()
   const authOpen = route.page === 'login' || route.page === 'signup'
   const page = pageRoute(route)
@@ -83,6 +87,7 @@ function Shell({ createSession, predictionsApi, chatApi, adminApi }: ShellProps)
                   renderMatchExtras={(extras) => (
                     <>
                       <PredictionPanel {...extras} api={predictionsApi} focus={route.page === 'match' && route.section === '/predictions'} />
+                      <AskMatchPanel match={extras.match} api={askApi} />
                       <ChatPanel {...extras} api={chatApi} focus={route.page === 'match' && route.section === '/chat'} />
                     </>
                   )}

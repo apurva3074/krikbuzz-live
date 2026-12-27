@@ -7,6 +7,9 @@
  *   `message.seq`, independent of ball seqs). Like `leaderboard`, sent only
  *   to LIVE subscribers, never replayed, never moving the ball cursor;
  *   clients recover missed messages with GET /api/matches/:id/chat?after=.
+ * - `commentary`: one AI commentary line for ball `ballSeq`, sent when it
+ *   is written (after the ball). LIVE subscribers only, never replayed,
+ *   never moving the cursor; missed lines are in GET /api/matches/:id/balls.
  * - `leaderboard`: the prediction leaderboard after a ball settled
  *   predictions. Sent only after `ready`/`resumed`, never counted as a
  *   delivery: it does not move the cursor and is not replayed (clients
@@ -379,4 +382,24 @@ export type ChatEvent = z.infer<typeof chatEventSchema>;
 /** The `chat` event for a committed message. Throws a ZodError if invalid. */
 export function toChatEvent(message: ChatMessageView): ChatEvent {
   return chatEventSchema.parse({ type: "chat", matchId: message.matchId, message });
+}
+
+/**
+ * One AI commentary line for ball `ballSeq`, written (and sent) after that
+ * ball: it never moves the ball cursor and is never replayed. Like `chat`,
+ * sent only to LIVE subscribers; clients recover missed lines from
+ * GET /api/matches/:id/balls (each ball's `commentary`).
+ */
+export const commentaryEventSchema = z.strictObject({
+  type: z.literal("commentary"),
+  matchId: z.string().min(1),
+  ballSeq: z.int().min(1).max(INT4_MAX),
+  text: z.string().min(1).max(1_000),
+});
+
+export type CommentaryEvent = z.infer<typeof commentaryEventSchema>;
+
+/** The `commentary` event for a stored line. Throws a ZodError if invalid. */
+export function toCommentaryEvent(line: { matchId: string; ballSeq: number; text: string }): CommentaryEvent {
+  return commentaryEventSchema.parse({ type: "commentary", matchId: line.matchId, ballSeq: line.ballSeq, text: line.text });
 }
