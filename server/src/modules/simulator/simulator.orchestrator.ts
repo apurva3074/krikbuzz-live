@@ -35,7 +35,7 @@ import { fullJitter, type RetryRandom } from "../../lib/jitter.js";
 import { applyDelivery } from "../scoring/scoring.engine.js";
 import { ScoringError } from "../scoring/scoring.errors.js";
 import type { Delivery, InningsState } from "../scoring/scoring.types.js";
-import { createDemoRoster, DEMO_INNINGS_CONFIG, DEMO_MATCH_ID, DEMO_MATCH_NAME, DEMO_TEAM_IDS } from "./simulator.config.js";
+import { createDemoRoster, DEMO_INNINGS_CONFIG, DEMO_MATCH_ID, DEMO_MATCH_NAME, DEMO_MATCH_VENUE, DEMO_TEAM_IDS } from "./simulator.config.js";
 import { DeliveryGeneratorError, SimulatorRepositoryError, SimulatorStateError } from "./simulator.errors.js";
 import { generateDelivery } from "./simulator.generator.js";
 import { nextInningsState } from "./simulator.innings.js";
@@ -71,6 +71,8 @@ export interface OrchestratorOptions {
   random: RandomFn;
   matchId?: string;
   matchName?: string;
+  /** Venue given to a newly created match (never changes an existing one). Default: DEMO_MATCH_VENUE. */
+  matchVenue?: string;
   /**
    * The match's teams: given to a newly created match, and assigned to an
    * existing one that has none (never overwriting an assignment). Defaults
@@ -203,6 +205,7 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
   const log = (message: string) => (options.log ?? console.log)(`[simulator] ${message}`);
   const config = DEMO_INNINGS_CONFIG;
 
+  const matchVenue = options.matchVenue ?? DEMO_MATCH_VENUE;
   let status: OrchestratorStatus = "idle";
   let state: InningsState | null = null;
   let haltReason: string | null = null;
@@ -297,7 +300,7 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
       log(`match "${matchId}" has no state and no balls: creating it`);
       if (signal.aborted) return cancelled("before creating the match");
       try {
-        const opening = await repository.createMatchWithState({ matchId, name: matchName, ...(teams === null ? {} : { teams }) });
+        const opening = await repository.createMatchWithState({ matchId, name: matchName, venue: matchVenue, ...(teams === null ? {} : { teams }) });
         log(`created match "${matchId}" at ${position(opening)}`);
         if (signal.aborted) return cancelled("after creating the match");
         return opening;

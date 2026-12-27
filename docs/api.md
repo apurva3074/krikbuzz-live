@@ -18,7 +18,8 @@ query: `src/modules/matches/matches.catalog.ts`. Errors use the shared shape
 ## `GET /api/matches`
 
 Every match, oldest first (then by id), read in **one** SQL statement
-(`Match LEFT JOIN MatchState` and its two `Team`s): no per-match query.
+(`Match LEFT JOIN MatchState`, its two `Team`s and its latest
+`MatchResult`): no per-match query.
 
 ```json
 {
@@ -27,6 +28,9 @@ Every match, oldest first (then by id), read in **one** SQL statement
       "id": "demo",
       "name": "Krikbuzz Live Demo Match",
       "status": "LIVE",
+      "venue": "Krikbuzz Oval",
+      "format": "T20",
+      "startsAt": null,
       "teams": [
         { "id": "team1", "name": "Coastal Comets", "shortName": "COM", "batting": true },
         { "id": "team2", "name": "Highland Hawks", "shortName": "HAW", "batting": false }
@@ -37,7 +41,14 @@ Every match, oldest first (then by id), read in **one** SQL statement
       "wickets": 2,
       "legalBalls": 36,
       "runRate": 7,
-      "lastSeq": 39
+      "lastSeq": 39,
+      "latestResult": {
+        "loopNo": 2,
+        "resultType": "WON_BY_WICKETS",
+        "winnerTeamId": "team2",
+        "margin": 4,
+        "summary": "Highland Hawks won by 4 wickets"
+      }
     }
   ]
 }
@@ -46,10 +57,12 @@ Every match, oldest first (then by id), read in **one** SQL statement
 | Field | Source |
 |---|---|
 | `id`, `name`, `status` | `Match` (`status`: `UPCOMING`, `LIVE` or `COMPLETED`) |
+| `venue`, `format`, `startsAt` | `Match`. `venue` is `null` when not known; `format` is `T20`, `ODI` or `TEST`; `startsAt` is the scheduled start (ISO 8601) or `null` when not scheduled (the always-live demo match) |
 | `teams` | the match's persisted sides (`Match.team1Id`/`team2Id` joined to `Team`), team 1 first. Each is `{ id, name, shortName, batting }`. A side the match has no team for is left out, never invented: a match without teams has `[]` |
 | `teams[].batting`, `battingTeamId` | the side batting in the **current innings**, from `MatchState.innings`: team 1 bats in odd innings (1, 3, …), team 2 in even ones (the rule the simulator's roster and the schema use). `battingTeamId` is that side's id, or `null` without a `MatchState` or when that side has no team |
 | `innings`, `runs`, `wickets`, `legalBalls`, `lastSeq` | `MatchState`: the persisted live innings state (`lastSeq` = seq of the latest persisted ball, `0` before the first) |
 | `runRate` | derived: `runs × 6 / legalBalls`, rounded to 2 decimals; `0` before the first legal ball |
+| `latestResult` | the `MatchResult` with the highest `loopNo`, or `null` before any has completed. Each loop of the demo match is a whole match, so while a loop is live this is the **previous** loop's result. `resultType` is `WON_BY_RUNS`, `WON_BY_WICKETS` or `TIE`; `winnerTeamId` and `margin` (runs, or wickets in hand) are `null` exactly for a `TIE` |
 
 A match without a `MatchState` row has `null` for `innings`, `runs`,
 `wickets`, `legalBalls`, `runRate`, `lastSeq` and `battingTeamId` (never

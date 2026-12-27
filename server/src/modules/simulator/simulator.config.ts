@@ -16,6 +16,9 @@ export const DEMO_MATCH_ID = "demo";
 /** Display name used when the demo match is first created. */
 export const DEMO_MATCH_NAME = "Krikbuzz Live Demo Match";
 
+/** Venue of the demo match (fictional ground). */
+export const DEMO_MATCH_VENUE = "Krikbuzz Oval";
+
 /**
  * Default top-level outcome weights, per 1000 deliveries, loosely modelled
  * on T20 cricket: about 33% dots, 10% fours, 4.5% sixes, 6% legal-ball

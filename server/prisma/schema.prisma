@@ -25,6 +25,19 @@ enum MatchStatus {
   UPCOMING
 }
 
+enum MatchFormat {
+  T20
+  ODI
+  TEST
+}
+
+/// How a completed match (or one loop of the demo match) ended.
+enum ResultType {
+  WON_BY_RUNS
+  WON_BY_WICKETS
+  TIE
+}
+
 enum DismissalType {
   BOWLED
   CAUGHT
@@ -80,8 +93,9 @@ model Team {
   shortName String
 
   players        Player[]
-  matchesAsTeam1 Match[]  @relation("MatchTeam1")
-  matchesAsTeam2 Match[]  @relation("MatchTeam2")
+  matchesAsTeam1 Match[]       @relation("MatchTeam1")
+  matchesAsTeam2 Match[]       @relation("MatchTeam2")
+  resultsWon     MatchResult[]
 
   createdAt DateTime @default(now())
 }
@@ -107,6 +121,12 @@ model Match {
   name   String
   status MatchStatus @default(UPCOMING)
 
+  /// Ground the match is played at. Null when not known.
+  venue    String?
+  format   MatchFormat @default(T20)
+  /// Scheduled start. Null when not scheduled (e.g. the always-live demo).
+  startsAt DateTime?
+
   /// Bats in odd innings (1, 3, ...). Null for matches created before teams existed.
   team1Id String?
   /// Bats in even innings (2, 4, ...).
@@ -118,6 +138,7 @@ model Match {
   predictions  Prediction[]
   chatMessages ChatMessage[]
   commentaries Commentary[]
+  results      MatchResult[]
   state        MatchState?
 
   createdAt DateTime @default(now())
@@ -218,10 +239,10 @@ model Prediction {
   innings Int
   over    Int
 
-  bucket PredictionBucket
-  status PredictionStatus @default(PENDING)
+  bucket     PredictionBucket
+  status     PredictionStatus @default(PENDING)
   /// 10 (correct bucket), 3 (neighbouring) or 0; always 0 unless SETTLED.
-  points Int              @default(0)
+  points     Int              @default(0)
   /// Runs scored in the over, extras included; set exactly when SETTLED.
   actualRuns Int?
   /// When it was settled or voided; null while PENDING.
@@ -279,4 +300,36 @@ model Commentary {
   ball  Ball  @relation(fields: [matchId, ballSeq], references: [matchId, seq])
 
   @@unique([matchId, ballSeq])
+}
+
+/// The result of one completed match: one row per loop of the demo match
+/// (each loop is a whole two-innings match), loop 1 for any other match.
+/// Written once, when the final innings ends; never updated. Scores are the
+/// final totals of each side (team 1 bats first). CHECK constraints live in
+/// migration SQL.
+model MatchResult {
+  matchId String
+  loopNo  Int
+
+  resultType   ResultType
+  /// Null exactly when resultType is TIE.
+  winnerTeamId String?
+  /// Runs (WON_BY_RUNS) or wickets in hand (WON_BY_WICKETS); null for a TIE.
+  margin       Int?
+  /// Human-readable result, e.g. "Highland Hawks won by 4 wickets".
+  summary      String
+
+  team1Runs       Int
+  team1Wickets    Int
+  team1LegalBalls Int
+  team2Runs       Int
+  team2Wickets    Int
+  team2LegalBalls Int
+
+  createdAt DateTime @default(now())
+
+  match  Match @relation(fields: [matchId], references: [id])
+  winner Team? @relation(fields: [winnerTeamId], references: [id], onDelete: Restrict)
+
+  @@id([matchId, loopNo])
 }

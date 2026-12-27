@@ -34,6 +34,9 @@ const summary = (overrides: Partial<MatchSummary> = {}): MatchSummary => ({
   id: MATCH_ID,
   name: "Krikbuzz Live Demo Match",
   status: "LIVE",
+  venue: "Krikbuzz Oval",
+  format: "T20",
+  startsAt: null,
   teams: [
     { id: "team1", name: "Coastal Comets", shortName: "COM", batting: true },
     { id: "team2", name: "Highland Hawks", shortName: "HAW", batting: false },
@@ -45,6 +48,7 @@ const summary = (overrides: Partial<MatchSummary> = {}): MatchSummary => ({
   legalBalls: 36,
   runRate: 7,
   lastSeq: 39,
+  latestResult: null,
   ...overrides,
 });
 
@@ -160,13 +164,16 @@ describe("match summaries", () => {
   const noTeams = { team1Id: null, team1Name: null, team1ShortName: null, team2Id: null, team2Name: null, team2ShortName: null };
   const state = { innings: 2, runs: 77, wickets: 3, legalBalls: 50, lastSeq: 120 };
   const noState = { innings: null, runs: null, wickets: null, legalBalls: null, lastSeq: null };
-  const row = { id: "m", name: "M", status: "LIVE", ...teams, ...state };
+  const details = { venue: "Krikbuzz Oval", format: "T20", startsAt: null };
+  const noResult = { resultLoopNo: null, resultType: null, resultWinnerTeamId: null, resultMargin: null, resultSummary: null };
+  const row = { id: "m", name: "M", status: "LIVE", ...details, ...teams, ...state, ...noResult };
 
   it("maps persisted columns and derives the run rate (runs per six legal balls, 2 decimals)", () => {
     expect(toMatchSummary(row)).toEqual({
       id: "m",
       name: "M",
       status: "LIVE",
+      ...details,
       teams: [
         { id: "team1", name: "Coastal Comets", shortName: "COM", batting: false },
         { id: "team2", name: "Highland Hawks", shortName: "HAW", batting: true },
@@ -174,6 +181,7 @@ describe("match summaries", () => {
       battingTeamId: "team2",
       ...state,
       runRate: 9.24,
+      latestResult: null,
     });
     expect(runRate(0, 0)).toBe(0);
     expect(runRate(10, 6)).toBe(10);
@@ -199,6 +207,29 @@ describe("match summaries", () => {
     ]);
   });
 
+  it("reports a scheduled start as ISO 8601 and the latest completed result", () => {
+    const startsAt = new Date("2026-12-31T14:00:00.000Z");
+    const won = toMatchSummary({
+      ...row,
+      startsAt,
+      resultLoopNo: 3,
+      resultType: "WON_BY_WICKETS",
+      resultWinnerTeamId: "team2",
+      resultMargin: 4,
+      resultSummary: "Highland Hawks won by 4 wickets",
+    });
+    expect(won.startsAt).toBe("2026-12-31T14:00:00.000Z");
+    expect(won.latestResult).toEqual({
+      loopNo: 3,
+      resultType: "WON_BY_WICKETS",
+      winnerTeamId: "team2",
+      margin: 4,
+      summary: "Highland Hawks won by 4 wickets",
+    });
+    const tie = toMatchSummary({ ...row, resultLoopNo: 1, resultType: "TIE", resultSummary: "Match tied" });
+    expect(tie.latestResult).toEqual({ loopNo: 1, resultType: "TIE", winnerTeamId: null, margin: null, summary: "Match tied" });
+  });
+
   it("lists no teams for a match without them, and only the side that exists for a partial one", () => {
     expect(toMatchSummary({ ...row, ...noTeams })).toMatchObject({ teams: [], battingTeamId: null });
     const onlyTeam1 = toMatchSummary({ ...row, team2Id: null, team2Name: null, team2ShortName: null }); // innings 2: team 2 bats
@@ -217,7 +248,7 @@ describe("GET /api/matches/:id/balls", () => {
     expect(res.status).toBe(200);
     expect(res.headers["content-type"]).toMatch(/^application\/json/);
     expect(seqs(res.body)).toEqual(range(1, 30));
-    expect(res.body.balls[0]).toEqual(toBallEvent(HISTORY[0]!));
+    expect(res.body.balls[0]).toEqual({ ...toBallEvent(HISTORY[0]!), commentary: null });
     expect(res.body.balls.every((b: { type: string; seq: unknown }) => b.type === "ball" && Number.isInteger(b.seq))).toBe(true);
     expect(findUnique).not.toHaveBeenCalled();
   });
@@ -495,7 +526,7 @@ describe("player names in REST ball events", () => {
     }
     const wicket = res.body.balls.find((b: { playerOutId: string | null }) => b.playerOutId !== null);
     expect(wicket.playerOutName).toBe(`Name of ${wicket.playerOutId}`);
-    expect(res.body.balls[0]).toEqual(toBallEvent(HISTORY[0]!, players));
+    expect(res.body.balls[0]).toEqual({ ...toBallEvent(HISTORY[0]!, players), commentary: null });
   });
 
   it("still returns the whole history, with null names, when names cannot be loaded", async () => {
