@@ -1,4 +1,5 @@
 import { type Route, destinationHash, matchHash, navigate, parseRoute, useRoute } from './app/navigation'
+import { SiteFooter } from './app/SiteFooter'
 import { SiteHeader } from './app/SiteHeader'
 import { AdminPage } from './features/admin/AdminPage'
 import type { AdminApi } from './features/admin/admin.api'
@@ -6,7 +7,7 @@ import { AuthProvider } from './features/auth/AuthProvider'
 import { LoginPage } from './features/auth/components/LoginPage'
 import { SignupPage } from './features/auth/components/SignupPage'
 import type { LiveSessionFactory } from './features/live-match/hooks/liveSessionStore'
-import { LandingPage } from './features/landing/LandingPage'
+import { HomePage } from './features/home/HomePage'
 import { LeaderboardPage } from './features/leaderboard/LeaderboardPage'
 import { LiveMatchPage } from './features/live-match/pages/LiveMatchPage'
 import { PredictionPanel } from './features/predictions/components/PredictionPanel'
@@ -61,44 +62,51 @@ function Shell({ createSession, predictionsApi, chatApi, adminApi, askApi }: She
   const authOpen = route.page === 'login' || route.page === 'signup'
   const page = pageRoute(route)
   const onHome = page.page === 'home'
+  // The pages of the new design: full width, running up under the floating header.
+  const fullBleed = onHome || page.page === 'match' || page.page === 'profile' || page.page === 'leaderboard'
 
   return (
-    <div className={`flex min-h-dvh flex-col ${onHome ? 'bg-kb-paper' : 'bg-slate-950'} text-slate-100`}>
+    <div className={`flex min-h-dvh flex-col ${fullBleed ? 'bg-kb-paper' : 'bg-slate-950'} text-slate-100`}>
       <div inert={authOpen} aria-hidden={authOpen || undefined} className="flex flex-1 flex-col">
         <SiteHeader />
 
-        {onHome ? (
-          // The hero runs up under the floating header (its height: top gap + 56px pill).
+        {fullBleed ? (
+          // These pages run up under the floating header (its height: top gap + 56px pill).
           <main className="-mt-[68px] flex flex-1 flex-col sm:-mt-[72px]">
-            <LandingPage />
-          </main>
-        ) : (
-          <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-6 px-4 py-8 sm:px-6">
-            {page.page === 'match' && (
-              <>
-                <div className="flex flex-col gap-1">
-                  <h2 className="text-3xl font-bold tracking-tight text-white">Match Centre</h2>
-                  <p className="max-w-prose text-base text-slate-300 sm:text-lg">Real-time cricket, ball by ball.</p>
-                </div>
+            {page.page === 'profile' && <ProfilePage api={predictionsApi} />}
+            {page.page === 'leaderboard' && <LeaderboardPage api={predictionsApi} />}
+            {onHome ? (
+              <HomePage />
+            ) : (
+              page.page === 'match' && (
                 <LiveMatchPage
                   createSession={createSession}
                   matchId={page.matchId}
                   onSelectMatch={(id) => navigate(matchHash(id))}
-                  renderMatchExtras={(extras) => (
+                  heading={
                     <>
-                      <PredictionPanel {...extras} api={predictionsApi} focus={route.page === 'match' && route.section === '/predictions'} />
-                      <AskMatchPanel match={extras.match} api={askApi} />
-                      <ChatPanel {...extras} api={chatApi} focus={route.page === 'match' && route.section === '/chat'} />
+                      <h2 className="font-display text-hero leading-[0.88] font-extrabold tracking-[-0.01em]">Match Centre</h2>
+                      <p className="mt-4 max-w-[46ch] text-intro leading-[1.45]">
+                        Real-time cricket, ball by ball. Call the next over before it&rsquo;s bowled and talk it through with other fans.
+                      </p>
                     </>
+                  }
+                  renderMatchExtras={(extras) => (
+                    <PredictionPanel {...extras} api={predictionsApi} focus={route.page === 'match' && route.section === '/predictions'} />
                   )}
+                  renderMatchChat={(extras) => <ChatPanel {...extras} api={chatApi} focus={route.page === 'match' && route.section === '/chat'} />}
+                  renderMatchAside={(extras) => <AskMatchPanel match={extras.match} api={askApi} />}
                 />
-              </>
+              )
             )}
-            {page.page === 'leaderboard' && <LeaderboardPage api={predictionsApi} />}
-            {page.page === 'profile' && <ProfilePage api={predictionsApi} />}
+          </main>
+        ) : (
+          <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-6 px-4 py-8 sm:px-6">
             {page.page === 'admin' && <AdminPage api={adminApi} />}
           </main>
         )}
+
+        <SiteFooter />
       </div>
 
       {route.page === 'login' && <LoginPage next={route.next} />}

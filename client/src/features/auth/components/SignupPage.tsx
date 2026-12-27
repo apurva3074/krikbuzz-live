@@ -57,23 +57,23 @@ export function SignupPage({ next }: SignupPageProps) {
         <>
           <p>
             Already have an account?{' '}
-            <a href={loginHash(next)} className="font-medium text-emerald-400 hover:text-emerald-300 focus-visible:outline-2 focus-visible:outline-emerald-400">
+            <a href={loginHash(next)} className="font-semibold text-kb-green underline underline-offset-4 hover:text-kb-green-dark focus-visible:outline-2 focus-visible:outline-kb-green">
               Log in
             </a>
           </p>
-          <p className="text-slate-500">The live match stays free to watch.</p>
+          <p className="text-kb-sub2">The live match stays free to watch.</p>
         </>
       }
     >
       {state.status === 'authenticated' && !submitting ? (
-        <p className="text-sm text-slate-300">
-          You are logged in as <span className="font-medium text-slate-100">{state.user.name}</span>.{' '}
-          <a href={back} className="font-medium text-emerald-400 hover:text-emerald-300 focus-visible:outline-2 focus-visible:outline-emerald-400">
+        <p className="text-body text-kb-sub">
+          You are logged in as <span className="font-semibold text-kb-ink">{state.user.name}</span>.{' '}
+          <a href={back} className="font-semibold text-kb-green underline underline-offset-4 hover:text-kb-green-dark focus-visible:outline-2 focus-visible:outline-kb-green">
             Continue
           </a>
         </p>
       ) : (
-        <form noValidate onSubmit={onSubmit} aria-label="Sign up" className="flex flex-col gap-5">
+        <form noValidate onSubmit={onSubmit} aria-label="Sign up" className="flex flex-col gap-5 max-sm:gap-[18px]">
           {formError && <FormAlert>{formError}</FormAlert>}
           <TextField label="Name" name="name" type="text" autoComplete="name" value={values.name} onChange={update('name')} error={errors.name} disabled={submitting} />
           <TextField label="Email" name="email" type="email" autoComplete="email" placeholder="you@example.com" hint="This is what you log in with." value={values.email} onChange={update('email')} error={errors.email} disabled={submitting} />

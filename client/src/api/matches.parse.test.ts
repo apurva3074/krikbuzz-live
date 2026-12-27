@@ -88,7 +88,18 @@ describe('parseMatchListResponse', () => {
           startsAt: '2026-12-20T09:30:00.000Z',
           latestResult: { loopNo: 1, resultType: 'WON_BY_RUNS', winnerTeamId: 'team1', margin: 12, summary: 'Coastal Comets won by 12 runs' },
         }),
-        matchPayload({ id: 'tie', latestResult: { loopNo: 3, resultType: 'TIE', winnerTeamId: null, margin: null, summary: 'Match tied' } }),
+        matchPayload({
+          id: 'tie',
+          latestResult: {
+            loopNo: 3,
+            resultType: 'TIE',
+            winnerTeamId: null,
+            margin: null,
+            summary: 'Match tied',
+            team1: { runs: 150, wickets: 8, legalBalls: 120 },
+            team2: { runs: 150, wickets: 7, legalBalls: 120 },
+          },
+        }),
       ],
     })
     expect(won).toMatchObject({
@@ -97,7 +108,15 @@ describe('parseMatchListResponse', () => {
       startsAt: '2026-12-20T09:30:00.000Z',
       latestResult: { loopNo: 1, resultType: 'WON_BY_RUNS', winnerTeamId: 'team1', margin: 12, summary: 'Coastal Comets won by 12 runs' },
     })
-    expect(tied!.latestResult).toEqual({ loopNo: 3, resultType: 'TIE', winnerTeamId: null, margin: null, summary: 'Match tied' })
+    expect(won!.latestResult!.totals).toBeNull()
+    expect(tied!.latestResult).toEqual({
+      loopNo: 3,
+      resultType: 'TIE',
+      winnerTeamId: null,
+      margin: null,
+      summary: 'Match tied',
+      totals: { team1: { runs: 150, wickets: 8, legalBalls: 120 }, team2: { runs: 150, wickets: 7, legalBalls: 120 } },
+    })
   })
 
   it('rejects an unknown format, a bad start time and an inconsistent result', () => {

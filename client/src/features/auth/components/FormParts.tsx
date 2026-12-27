@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 
 export function FormAlert({ children }: { children: ReactNode }) {
   return (
-    <p role="alert" className="rounded-lg border border-rose-900 bg-rose-950/40 px-3 py-2 text-sm text-rose-300">
+    <p role="alert" className="rounded-md border border-kb-red/30 bg-kb-red/[0.06] px-3 py-2.5 text-label font-medium text-kb-red-text">
       {children}
     </p>
   )
@@ -14,9 +14,9 @@ export function SubmitButton({ busy, busyLabel, children }: { busy: boolean; bus
       type="submit"
       disabled={busy}
       aria-busy={busy || undefined}
-      className="mt-2 inline-flex h-13 items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 font-display text-lg font-bold tracking-wide text-slate-950 uppercase shadow-lg shadow-emerald-500/25 hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-300 disabled:cursor-wait disabled:opacity-70"
+      className="mt-1 inline-flex min-h-[52px] max-sm:min-h-[54px] max-sm:text-[16px] items-center justify-center gap-2 rounded-md bg-kb-ink px-6 text-button-lg font-bold text-white hover:bg-kb-line focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-kb-ink disabled:cursor-wait disabled:opacity-70"
     >
-      {busy && <span aria-hidden="true" className="size-4 animate-spin rounded-full border-2 border-slate-950 border-t-transparent" />}
+      {busy && <span aria-hidden="true" className="size-4 animate-spin rounded-full border-2 border-white border-t-transparent" />}
       {busy ? busyLabel : children}
     </button>
   )

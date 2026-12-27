@@ -1,7 +1,10 @@
 /**
- * Match chat data for one match: history, live messages from the existing
+ * Match chat data for one match: live messages from the existing
  * session's socket (no second connection), gap recovery and sending. Match
  * state is not kept here. Mount it with a key of the match id.
+ *
+ * Viewers see only messages sent after they joined: the first request reads
+ * just the latest message, to learn where "now" is, and shows nothing from it.
  *
  * Recovery (`?after=<cursor>`, repeated while `hasMore`) runs after the
  * first page, after every new live connection (a socket replays balls, never
@@ -54,10 +57,10 @@ export interface UseChatOptions {
 export function useChat({ matchId, connection, subscribeChat, api = defaultChatApi }: UseChatOptions) {
   const [state, dispatch] = useReducer(chatReducer, initialChatState)
   const [loadRequest, setLoadRequest] = useState(0)
-  const [older, setOlder] = useState<{ loading: boolean; error: unknown | null }>({ loading: false, error: null })
   const [send, setSend] = useState<SendState>({ kind: 'idle' })
 
-  const loadLatest = useEffectEvent((signal: AbortSignal) => api.page(matchId, {}, { signal }))
+  // Only the latest message's seq is needed: it marks the join point.
+  const loadLatest = useEffectEvent((signal: AbortSignal) => api.page(matchId, { limit: 1 }, { signal }))
   useEffect(() => {
     const controller = new AbortController()
     loadLatest(controller.signal).then(
@@ -99,20 +102,6 @@ export function useChat({ matchId, connection, subscribeChat, api = defaultChatA
     setLoadRequest((n) => n + 1)
   }, [])
 
-  const loadOlder = useCallback(() => {
-    const oldest = state.messages[0]?.seq
-    if (oldest === undefined || older.loading) return
-    setOlder({ loading: true, error: null })
-    const controller = new AbortController()
-    api.page(matchId, { before: oldest }, { signal: controller.signal }).then(
-      (page) => {
-        dispatch({ type: 'older', page })
-        setOlder({ loading: false, error: null })
-      },
-      (error: unknown) => setOlder({ loading: false, error }),
-    )
-  }, [api, matchId, older.loading, state.messages])
-
   const sendMessage = useCallback(
     async (text: string): Promise<boolean> => {
       setSend({ kind: 'sending' })
@@ -129,5 +118,5 @@ export function useChat({ matchId, connection, subscribeChat, api = defaultChatA
     [api, matchId],
   )
 
-  return { state, older, send, retry, loadOlder, sendMessage }
+  return { state, send, retry, sendMessage }
 }

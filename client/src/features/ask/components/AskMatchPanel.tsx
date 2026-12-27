@@ -11,7 +11,13 @@ export interface AskMatchPanelProps {
   api?: AskApi
 }
 
-type AskState = { kind: 'idle' } | { kind: 'asking'; question: string } | { kind: 'answered'; question: string; result: AskResult } | { kind: 'error'; question: string; message: string }
+type Exchange =
+  | { id: number; question: string; kind: 'asking' }
+  | { id: number; question: string; kind: 'answered'; result: AskResult }
+  | { id: number; question: string; kind: 'error'; message: string }
+
+/** Only the latest question and its answer stay on screen: a new question replaces the previous one. */
+const MAX_EXCHANGES = 1
 
 /**
  * Ask the Match: a question box and an answer panel. Answers are phrased by
@@ -27,132 +33,162 @@ function AskPanel({ match, api = defaultAskApi }: AskMatchPanelProps) {
   const id = useId()
   const { state: auth } = useAuth()
   const [question, setQuestion] = useState('')
-  const [state, setState] = useState<AskState>({ kind: 'idle' })
+  const [exchanges, setExchanges] = useState<Exchange[]>([])
   const trimmed = question.replace(/\s+/g, ' ').trim()
   const length = [...trimmed].length
-  const asking = state.kind === 'asking'
+  const asking = exchanges.some((e) => e.kind === 'asking')
   const canAsk = length >= ASK_MIN_CHARS && length <= ASK_MAX_CHARS && !asking
 
   async function submit(event: FormEvent) {
     event.preventDefault()
     if (!canAsk) return
     const asked = trimmed
-    setState({ kind: 'asking', question: asked })
+    const exchangeId = Date.now()
+    const settle = (next: Exchange) => setExchanges((all) => all.map((e) => (e.id === exchangeId ? next : e)))
+    setExchanges((all) => [...all, { id: exchangeId, question: asked, kind: 'asking' as const }].slice(-MAX_EXCHANGES))
+    setQuestion('')
     try {
       const result = await api.ask(match.id, asked)
-      setState({ kind: 'answered', question: asked, result })
+      settle({ id: exchangeId, question: asked, kind: 'answered', result })
     } catch (error) {
-      setState({ kind: 'error', question: asked, message: askErrorMessage(error) })
+      settle({ id: exchangeId, question: asked, kind: 'error', message: askErrorMessage(error) })
     }
   }
 
+  const chip = 'inline-flex min-h-11 items-center rounded-full bg-white px-[18px] py-2 text-left text-label leading-tight font-semibold text-kb-ink hover:bg-[#eaf1ec]'
   return (
-    <section id="ask" aria-labelledby={`${id}-title`} className="flex scroll-mt-4 flex-col gap-3 rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-5">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h3 id={`${id}-title`} className="text-base font-semibold text-slate-100">
+    <section
+      id="ask"
+      aria-labelledby={`${id}-title`}
+      className="grid scroll-mt-24 gap-x-[clamp(28px,5vw,64px)] gap-y-8 rounded-[10px] bg-kb-green px-[clamp(20px,3.4vw,44px)] py-[clamp(24px,3.4vw,44px)] text-white max-sm:gap-y-5 max-sm:rounded-xl max-sm:px-[18px] max-sm:py-6 md:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]"
+    >
+      <div className="flex min-w-0 flex-col items-start gap-4">
+        <h2 id={`${id}-title`} className="font-display text-ask-title leading-[0.95] font-bold">
           Ask the Match
-        </h3>
-        <span className="text-xs text-slate-500">AI answers from the live scorecard only</span>
-      </div>
-
-      {auth.status === 'anonymous' ? (
-        <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-slate-300">
-          <span>Log in to ask questions about this match.</span>
-          <a href={loginHash('/matches')} className="rounded-md bg-emerald-500 px-3 py-1 font-semibold text-slate-950 hover:bg-emerald-400">
-            Log in to ask
-          </a>
-          <a href={signupHash('/matches')} className="font-medium text-emerald-400 hover:text-emerald-300">
-            or sign up
-          </a>
-        </p>
-      ) : auth.status === 'unknown' ? (
-        <p className="text-sm text-slate-400">Checking your sign-in…</p>
-      ) : (
-        <form onSubmit={(e) => void submit(e)} aria-label="Ask a question about the match" className="flex flex-col gap-2">
-          <label htmlFor={`${id}-question`} className="sr-only">
-            Question
-          </label>
-          <div className="flex items-end gap-2">
-            <input
-              id={`${id}-question`}
-              type="text"
-              value={question}
-              onChange={(e) => setQuestion(e.target.value)}
-              placeholder="e.g. How many runs are needed?"
-              maxLength={ASK_MAX_CHARS + 50}
-              aria-invalid={length > ASK_MAX_CHARS || undefined}
-              aria-describedby={`${id}-count`}
-              className="min-h-11 w-full min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-emerald-400"
-            />
-            <button
-              type="submit"
-              disabled={!canAsk}
-              aria-busy={asking || undefined}
-              className="shrink-0 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-300 disabled:cursor-not-allowed disabled:opacity-60"
+        </h2>
+        <p className="max-w-[34ch] text-label leading-relaxed text-[#ddede3]">AI answers, using only this match&rsquo;s scorecard. If it isn&rsquo;t there, it says so.</p>
+        {auth.status === 'anonymous' ? (
+          <p className="flex flex-wrap items-center gap-x-3.5 gap-y-2.5 text-label">
+            <span className="sr-only">Log in to ask questions about this match.</span>
+            <a
+              href={loginHash('/matches')}
+              className="inline-flex min-h-11 items-center rounded-md bg-kb-yellow px-5 text-label font-bold text-kb-ink hover:bg-kb-yellow-hover"
             >
-              {asking ? 'Asking…' : 'Ask'}
-            </button>
-          </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex flex-wrap gap-1.5">
-              {EXAMPLE_QUESTIONS.map((example) => (
-                <button
-                  key={example}
-                  type="button"
-                  onClick={() => setQuestion(example)}
-                  className="rounded-full border border-slate-700 px-2.5 py-0.5 text-slate-300 hover:bg-slate-800"
-                >
-                  {example}
-                </button>
-              ))}
+              Log in to ask
+            </a>
+            <span>
+              or{' '}
+              <a href={signupHash('/matches')} className="font-bold text-white underline underline-offset-4">
+                sign up
+              </a>
+            </span>
+          </p>
+        ) : auth.status === 'unknown' ? (
+          <p className="text-label text-[#ddede3]">Checking your sign-in…</p>
+        ) : (
+          <form onSubmit={(e) => void submit(e)} aria-label="Ask a question about the match" className="flex w-full flex-col gap-2">
+            <label htmlFor={`${id}-question`} className="text-label font-semibold">
+              Your question
+            </label>
+            <div className="flex items-stretch gap-2">
+              <input
+                id={`${id}-question`}
+                type="text"
+                aria-label="Question"
+                value={question}
+                onChange={(e) => setQuestion(e.target.value)}
+                placeholder="e.g. How many runs are needed?"
+                maxLength={ASK_MAX_CHARS + 50}
+                aria-invalid={length > ASK_MAX_CHARS || undefined}
+                aria-describedby={`${id}-count`}
+                className="min-h-11 w-full min-w-0 flex-1 rounded-md border-2 border-transparent bg-white px-3.5 text-label text-kb-ink placeholder:text-kb-sub2/70 focus-visible:border-kb-yellow focus-visible:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!canAsk}
+                aria-busy={asking || undefined}
+                className="min-h-11 shrink-0 cursor-pointer rounded-md bg-kb-yellow px-5 text-label font-bold text-kb-ink hover:bg-kb-yellow-hover disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {asking ? 'Asking…' : 'Ask'}
+              </button>
             </div>
-            <span id={`${id}-count`} className={`tabular-nums ${length > ASK_MAX_CHARS ? 'text-rose-300' : 'text-slate-500'}`}>
+            <span id={`${id}-count`} className={`self-end text-tag tabular-nums ${length > ASK_MAX_CHARS ? 'text-kb-yellow' : 'text-[#ddede3]/80'}`}>
               {length}/{ASK_MAX_CHARS}
             </span>
-          </div>
-        </form>
-      )}
+          </form>
+        )}
+      </div>
 
-      <AnswerPanel state={state} />
+      <div className="flex min-w-0 flex-col gap-6">
+        {exchanges.length > 0 && (
+          <ol aria-live="polite" aria-label="Questions and answers" className="flex flex-col gap-6">
+            {exchanges.map((exchange) => (
+              <li key={exchange.id} className="flex flex-col gap-2.5">
+                <h3 className="font-display text-callout leading-tight font-bold">{exchange.question}</h3>
+                <Answer exchange={exchange} />
+              </li>
+            ))}
+          </ol>
+        )}
+
+        <div>
+          <h3 className="mb-2.5 text-label font-semibold">Try asking</h3>
+          <div className="flex flex-wrap gap-2">
+            {EXAMPLE_QUESTIONS.map((example) =>
+              auth.status === 'authenticated' ? (
+                <button key={example} type="button" onClick={() => setQuestion(example)} className={`${chip} cursor-pointer`}>
+                  {example}
+                </button>
+              ) : (
+                <a key={example} href={loginHash('/matches')} className={`${chip} no-underline`}>
+                  {example}
+                </a>
+              ),
+            )}
+          </div>
+        </div>
+      </div>
     </section>
   )
 }
 
-function AnswerPanel({ state }: { state: AskState }) {
-  if (state.kind === 'idle') return null
-  return (
-    <div aria-live="polite" className="flex flex-col gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-sm">
-      <p className="text-xs text-slate-400">
-        <span className="font-medium text-slate-300">You asked:</span> {state.question}
+const answerBox = 'rounded-md bg-white px-4 py-3 text-label leading-relaxed text-kb-ink'
+
+function Answer({ exchange }: { exchange: Exchange }) {
+  if (exchange.kind === 'asking') return <p className={`${answerBox} text-kb-sub`}>Checking the scorecard…</p>
+  if (exchange.kind === 'error') {
+    return (
+      <p role="alert" className={`${answerBox} font-medium text-kb-red-text`}>
+        {exchange.message}
       </p>
-      {state.kind === 'asking' && <p className="text-slate-400">Checking the scorecard…</p>}
-      {state.kind === 'error' && (
-        <p role="alert" className="text-rose-300">
-          {state.message}
-        </p>
+    )
+  }
+  const { result } = exchange
+  if (!result.answered) {
+    return (
+      <div role="status" className="rounded-md border-2 border-dashed border-white/70 px-4 py-3 text-label leading-relaxed">
+        <p className="font-bold">No data yet</p>
+        <p className="text-[#ddede3]">{result.answer}</p>
+      </div>
+    )
+  }
+  return (
+    <div className={answerBox}>
+      <p>{result.answer}</p>
+      {result.facts.length > 0 && (
+        <details className="mt-2 text-tag text-kb-sub">
+          <summary className="cursor-pointer font-semibold select-none">
+            Based on {result.facts.length} scorecard fact{result.facts.length === 1 ? '' : 's'}
+          </summary>
+          <ul aria-label="Facts used" className="mt-1.5 flex flex-col gap-0.5">
+            {result.facts.map((fact) => (
+              <li key={fact.key}>
+                {fact.label}: <span className="font-mono text-kb-ink">{String(fact.value)}</span>
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
-      {state.kind === 'answered' &&
-        (state.result.answered ? (
-          <>
-            <p className="text-slate-100">{state.result.answer}</p>
-            {state.result.facts.length > 0 && (
-              <details className="text-xs text-slate-400">
-                <summary className="cursor-pointer select-none">Based on {state.result.facts.length} scorecard fact{state.result.facts.length === 1 ? '' : 's'}</summary>
-                <ul aria-label="Facts used" className="mt-1.5 flex flex-col gap-0.5">
-                  {state.result.facts.map((fact) => (
-                    <li key={fact.key}>
-                      {fact.label}: <span className="font-mono text-slate-200">{String(fact.value)}</span>
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            )}
-          </>
-        ) : (
-          <p role="status" className="text-amber-300">
-            {state.result.answer}
-          </p>
-        ))}
     </div>
   )
 }

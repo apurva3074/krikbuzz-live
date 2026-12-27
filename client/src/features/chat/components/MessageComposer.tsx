@@ -48,22 +48,22 @@ export function MessageComposer({ send, onSend }: MessageComposerProps) {
           placeholder="Say something about the match…"
           aria-invalid={tooLong || tooManyLines || undefined}
           aria-describedby={`${id}-count`}
-          className="min-h-11 w-full min-w-0 flex-1 resize-none rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-emerald-400"
+          className="min-h-11 w-full min-w-0 flex-1 resize-none rounded-md border-2 border-kb-rule bg-white px-3 py-2 text-base text-kb-ink placeholder:text-kb-sub2 focus-visible:border-kb-green focus-visible:outline-none"
         />
         <button
           type="submit"
           disabled={!canSend}
           aria-busy={sending || undefined}
-          className="shrink-0 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-300 disabled:cursor-not-allowed disabled:opacity-60"
+          className="shrink-0 rounded-md bg-kb-green px-4 py-2.5 text-base font-semibold text-white hover:bg-kb-green-dark focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-kb-green disabled:cursor-not-allowed disabled:opacity-60"
         >
           {sending ? 'Sending…' : 'Send'}
         </button>
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <span role={send.kind === 'error' ? 'alert' : undefined} className="text-rose-300">
+        <span role={send.kind === 'error' ? 'alert' : undefined} className="text-kb-red-text">
           {send.kind === 'error' ? send.message : tooManyLines ? `At most ${CHAT_MAX_LINE_BREAKS} line breaks.` : ''}
         </span>
-        <span id={`${id}-count`} className={`tabular-nums ${tooLong ? 'text-rose-300' : 'text-slate-500'}`}>
+        <span id={`${id}-count`} className={`tabular-nums ${tooLong ? 'text-kb-red-text' : 'text-kb-sub2'}`}>
           {length}/{CHAT_MAX_CHARS}
         </span>
       </div>

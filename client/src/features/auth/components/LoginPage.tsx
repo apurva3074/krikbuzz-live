@@ -52,23 +52,23 @@ export function LoginPage({ next }: LoginPageProps) {
         <>
           <p>
             New here?{' '}
-            <a href={signupHash(next)} className="font-medium text-emerald-400 hover:text-emerald-300 focus-visible:outline-2 focus-visible:outline-emerald-400">
+            <a href={signupHash(next)} className="font-semibold text-kb-green underline underline-offset-4 hover:text-kb-green-dark focus-visible:outline-2 focus-visible:outline-kb-green">
               Sign up
             </a>
           </p>
-          <p className="text-slate-500">Watching the live match never needs an account.</p>
+          <p className="text-kb-sub2">Watching the live match never needs an account.</p>
         </>
       }
     >
       {state.status === 'authenticated' && !submitting ? (
-        <p className="text-sm text-slate-300">
-          You are logged in as <span className="font-medium text-slate-100">{state.user.name}</span>.{' '}
-          <a href={back} className="font-medium text-emerald-400 hover:text-emerald-300 focus-visible:outline-2 focus-visible:outline-emerald-400">
+        <p className="text-body text-kb-sub">
+          You are logged in as <span className="font-semibold text-kb-ink">{state.user.name}</span>.{' '}
+          <a href={back} className="font-semibold text-kb-green underline underline-offset-4 hover:text-kb-green-dark focus-visible:outline-2 focus-visible:outline-kb-green">
             Continue
           </a>
         </p>
       ) : (
-        <form noValidate onSubmit={onSubmit} aria-label="Log in" className="flex flex-col gap-5">
+        <form noValidate onSubmit={onSubmit} aria-label="Log in" className="flex flex-col gap-5 max-sm:gap-[18px]">
           {formError && <FormAlert>{formError}</FormAlert>}
           <TextField label="Email" name="email" type="email" autoComplete="email" placeholder="you@example.com" value={values.email} onChange={update('email')} error={errors.email} disabled={submitting} />
           <PasswordField label="Password" name="password" autoComplete="current-password" value={values.password} onChange={update('password')} error={errors.password} disabled={submitting} />

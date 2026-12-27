@@ -29,7 +29,7 @@ function MatchChat({ match, snapshot, subscribeChat, focus = false, api }: ChatP
   const sectionRef = useRef<HTMLElement>(null)
   const session = snapshot?.state ?? null
   const connection = session?.connection ?? null
-  const { state, older, send, retry, loadOlder, sendMessage } = useChat({ matchId: match.id, connection, subscribeChat, api })
+  const { state, send, retry, sendMessage } = useChat({ matchId: match.id, connection, subscribeChat, api })
   const status = session?.live.phase === 'live' ? session.live.live.match.status : match.status
   const reconnecting = connection !== null && connection.kind !== 'live' && connection.kind !== 'idle'
   const userId = auth.status === 'authenticated' ? auth.user.id : null
@@ -39,63 +39,52 @@ function MatchChat({ match, snapshot, subscribeChat, focus = false, api }: ChatP
   }, [focus])
 
   return (
-    <section ref={sectionRef} id="chat" aria-labelledby="chat-title" className="flex scroll-mt-4 flex-col gap-3 rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-5">
+    <section ref={sectionRef} id="chat" aria-labelledby="chat-title" className="flex scroll-mt-24 flex-col gap-3.5 rounded-[10px] bg-white px-[clamp(18px,2.2vw,26px)] py-[22px] text-kb-ink max-sm:rounded-xl max-sm:px-[18px] max-sm:py-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 id="chat-title" className="text-base font-semibold text-slate-100">
+        <h3 id="chat-title" className="font-display text-panel-title leading-[1.05] font-bold">
           Match chat
         </h3>
         {reconnecting && (
-          <span role="status" className="rounded-full border border-amber-800 bg-amber-950 px-2.5 py-0.5 text-xs font-medium text-amber-300">
+          <span role="status" className="rounded-full bg-kb-yellow px-2.5 py-0.5 text-sm font-semibold text-kb-ink">
             Reconnecting… new messages will catch up
           </span>
         )}
       </div>
 
-      {state.phase === 'loading' && <p className="text-sm text-slate-400">Loading messages…</p>}
+      {state.phase === 'loading' && <p className="text-kb-sub">Loading messages…</p>}
       {state.phase === 'error' && (
-        <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-rose-300">
+        <div role="alert" className="flex flex-wrap items-center gap-3 text-kb-red-text">
           <span>The chat could not be loaded.</span>
-          <button type="button" onClick={retry} className="rounded-md border border-rose-700 px-3 py-1 font-medium hover:bg-rose-950">
+          <button type="button" onClick={retry} className="inline-flex min-h-11 items-center rounded-md border-2 border-kb-green px-4 font-semibold text-kb-green hover:bg-kb-hover">
             Retry
           </button>
         </div>
       )}
       {state.phase === 'ready' && (
         <>
-          {state.hasOlder && (
-            <button
-              type="button"
-              onClick={loadOlder}
-              disabled={older.loading}
-              className="self-center rounded-md px-3 py-1 text-xs font-medium text-slate-300 hover:bg-slate-800 disabled:opacity-60"
-            >
-              {older.loading ? 'Loading…' : 'Load earlier messages'}
-            </button>
-          )}
-          {older.error !== null && <p className="text-center text-xs text-rose-300">Earlier messages could not be loaded.</p>}
           {state.messages.length === 0 ? (
-            <p className="py-6 text-center text-sm text-slate-400">No messages yet. Start the conversation!</p>
+            <p className="py-6 text-center text-kb-sub">No new messages since you joined. Say hello!</p>
           ) : (
             <MessageList messages={state.messages} currentUserId={userId} />
           )}
         </>
       )}
 
-      <div className="border-t border-slate-800 pt-3">
+      <div className="mt-1 border-t border-kb-rule pt-4">
         {auth.status === 'anonymous' ? (
-          <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-slate-300">
+          <p className="flex flex-wrap items-center gap-x-3 gap-y-2 text-kb-sub">
             <span>Log in to join the chat.</span>
-            <a href={loginHash('/chat')} className="rounded-md bg-emerald-500 px-3 py-1 font-semibold text-slate-950 hover:bg-emerald-400">
+            <a href={loginHash('/chat')} className="inline-flex min-h-11 items-center rounded-md border-2 border-kb-green px-4 font-semibold text-kb-green hover:bg-kb-hover">
               Log in to chat
             </a>
-            <a href={signupHash('/chat')} className="font-medium text-emerald-400 hover:text-emerald-300">
+            <a href={signupHash('/chat')} className="font-semibold text-kb-green underline underline-offset-4 hover:text-kb-green-dark">
               or sign up
             </a>
           </p>
         ) : auth.status === 'unknown' ? (
-          <p className="text-sm text-slate-400">Checking your sign-in…</p>
+          <p className="text-kb-sub">Checking your sign-in…</p>
         ) : status !== 'LIVE' ? (
-          <p className="text-sm text-slate-400">Chat opens while the match is live.</p>
+          <p className="text-kb-sub">Chat opens while the match is live.</p>
         ) : (
           <MessageComposer send={send} onSend={sendMessage} />
         )}

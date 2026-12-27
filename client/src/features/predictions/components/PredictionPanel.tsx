@@ -29,7 +29,8 @@ export function PredictionPanel(props: PredictionPanelProps) {
   return <PredictionsForMatch key={`${props.match.id}|${userId ?? 'anonymous'}`} {...props} />
 }
 
-const bucketLabel: Record<Bucket, string> = { '0-5': '0–5 runs', '6-10': '6–10 runs', '11+': '11+ runs' }
+/** A bucket as shown: "0-5" → "0–5". */
+const shownBucket = (bucket: Bucket) => bucket.replace('-', '–')
 
 function PredictionsForMatch({ match, snapshot, subscribeLeaderboard, focus = false, api }: PredictionPanelProps) {
   const { state: auth } = useAuth()
@@ -61,19 +62,23 @@ function PredictionsForMatch({ match, snapshot, subscribeLeaderboard, focus = fa
   const history = mine.predictions.filter((p) => p !== targetPrediction && p !== lockedPrediction)
 
   return (
-    <div className="grid gap-4 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-      <section ref={sectionRef} id="predictions" aria-labelledby="predictions-title" className="flex scroll-mt-4 flex-col gap-4 rounded-xl border border-slate-800 bg-slate-900 p-5">
+    <div className="flex flex-wrap gap-6 max-sm:gap-4">
+      <section
+        ref={sectionRef}
+        id="predictions"
+        aria-labelledby="predictions-title"
+        className="m-[5px] flex min-w-0 flex-[1.5_1_320px] scroll-mt-24 flex-col gap-4 rounded-[10px] bg-kb-night px-[clamp(18px,2.4vw,28px)] py-[22px] text-white shadow-[0_0_0_5px_#fff] max-sm:m-0 max-sm:rounded-[14px] max-sm:border-[3px] max-sm:border-white max-sm:shadow-none max-sm:px-[18px] max-sm:py-5"
+      >
         <div className="flex flex-col gap-1">
-          <h3 id="predictions-title" className="text-base font-semibold text-slate-100">
+          <h3 id="predictions-title" className="text-label font-semibold text-kb-mute">
             Predict the over
           </h3>
-          <p className="text-sm text-slate-400">How many runs (extras included) will the over produce?</p>
         </div>
 
         {live === null ? (
-          <p className="text-sm text-slate-400">Predictions open once the live score is loaded.</p>
+          <p className="text-label text-kb-mute">Predictions open once the live score is loaded.</p>
         ) : target === null ? (
-          <p className="text-sm text-slate-400">Predictions reopen when the next innings begins.</p>
+          <p className="text-label text-kb-mute">Predictions reopen when the next innings begins.</p>
         ) : (
           <TargetOver
             target={target}
@@ -86,7 +91,7 @@ function PredictionsForMatch({ match, snapshot, subscribeLeaderboard, focus = fa
         )}
 
         {lockedPrediction !== null && inProgress !== null && (
-          <p role="status" className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-900 bg-amber-950/30 px-3 py-2 text-sm text-amber-200">
+          <p role="status" className="flex flex-wrap items-center gap-2 rounded-md border-2 border-kb-yellow px-3 py-2 text-label text-kb-yellow">
             <span aria-hidden="true">🔒</span>
             <span>
               Locked: {overLabel(inProgress)} is being bowled. You picked <strong>{lockedPrediction.bucket}</strong>.
@@ -96,7 +101,7 @@ function PredictionsForMatch({ match, snapshot, subscribeLeaderboard, focus = fa
 
         {userId !== null && history.length > 0 && <PredictionHistory predictions={history} />}
         {userId !== null && mine.error !== null && !mine.loaded && (
-          <p role="alert" className="text-sm text-rose-300">
+          <p role="alert" className="text-label text-[#ff8a9b]">
             Your predictions could not be loaded.
           </p>
         )}
@@ -123,8 +128,13 @@ function TargetOver({ target, prediction, authStatus, loaded, submit, onPredict 
   const showLoginPrompt = anonymous
 
   return (
-    <div className="flex flex-col gap-3">
-      <p className="text-sm font-medium text-slate-200">{overLabel(target)}</p>
+    <div className="flex flex-col gap-4">
+      <div>
+        <p className="font-display text-card-title leading-[1.05] font-bold text-kb-yellow">
+          How many runs off over {target.over + 1}?{target.innings === 2 && <span className="ml-2 font-body text-base font-normal text-kb-mute2">2nd innings</span>}
+        </p>
+        <p className="mt-1 text-base text-kb-mute2">Extras count. 10 points for the right range, 3 for the one next to it.</p>
+      </div>
       <div role="group" aria-label={`Runs in ${overLabel(target).toLowerCase()}`} className="grid grid-cols-3 gap-2">
         {BUCKETS.map((bucket) => {
           const selected = prediction?.bucket === bucket
@@ -133,40 +143,39 @@ function TargetOver({ target, prediction, authStatus, loaded, submit, onPredict 
               key={bucket}
               type="button"
               aria-pressed={selected}
+              aria-label={`${bucket} runs${busy && submit.bucket === bucket ? ', saving' : ''}`}
               disabled={disabled || anonymous}
               onClick={() => onPredict(bucket)}
-              className={`rounded-lg border px-2 py-3 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 disabled:cursor-not-allowed ${
-                selected
-                  ? 'border-emerald-500 bg-emerald-500/15 text-emerald-200'
-                  : 'border-slate-700 bg-slate-950 text-slate-100 enabled:hover:border-emerald-600 enabled:hover:bg-slate-800 disabled:opacity-60'
+              className={`flex min-h-16 max-sm:min-h-14 flex-col items-center justify-center rounded-md border-2 font-display text-stat leading-none font-bold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-kb-yellow disabled:cursor-not-allowed ${
+                selected ? 'border-kb-yellow bg-kb-yellow text-kb-ink' : 'border-kb-line2 bg-kb-night2 text-white enabled:hover:border-kb-yellow disabled:opacity-70'
               }`}
             >
-              <span className="block text-base">{bucket}</span>
-              <span className="block text-xs font-normal text-slate-400">{busy && submit.bucket === bucket ? 'Saving…' : bucketLabel[bucket]}</span>
+              {shownBucket(bucket)}
+              {busy && submit.bucket === bucket && <span className="mt-1 font-body text-sm font-semibold">Saving…</span>}
             </button>
           )
         })}
       </div>
 
       {showLoginPrompt && (
-        <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-slate-300">
-          <span>Log in to make a prediction.</span>
-          <a href={loginHash('/predictions')} className="rounded-md bg-emerald-500 px-3 py-1 font-semibold text-slate-950 hover:bg-emerald-400">
+        <p className="flex flex-wrap items-center gap-x-4 gap-y-2.5 text-base text-kb-mute2">
+          <span className="sr-only">Log in to make a prediction.</span>
+          <a href={loginHash('/predictions')} className="inline-flex min-h-[46px] items-center rounded-md bg-kb-yellow px-[18px] font-bold text-kb-ink hover:bg-kb-yellow-hover">
             Log in to predict
           </a>
-          <a href={signupHash('/predictions')} className="font-medium text-emerald-400 hover:text-emerald-300">
+          <a href={signupHash('/predictions')} className="font-bold text-white underline underline-offset-4 hover:text-kb-yellow">
             or sign up
           </a>
         </p>
       )}
-      {authStatus === 'unknown' && <p className="text-sm text-slate-400">Checking your sign-in…</p>}
+      {authStatus === 'unknown' && <p className="text-label text-kb-mute">Checking your sign-in…</p>}
       {prediction !== null && (
-        <p role="status" className="text-sm text-emerald-300">
+        <p role="status" className="text-label text-kb-yellow">
           Prediction saved: <strong>{prediction.bucket}</strong>. It locks when the over starts.
         </p>
       )}
       {submit.kind === 'error' && (
-        <p role="alert" className="text-sm text-rose-300">
+        <p role="alert" className="text-label text-[#ff8a9b]">
           {submit.message}
         </p>
       )}
@@ -175,26 +184,26 @@ function TargetOver({ target, prediction, authStatus, loaded, submit, onPredict 
 }
 
 function resultText(p: Prediction): { text: string; tone: string } {
-  if (p.status === 'VOID') return { text: 'Void: the over was not bowled', tone: 'text-slate-400' }
-  if (p.status === 'PENDING') return { text: 'Awaiting result', tone: 'text-slate-400' }
+  if (p.status === 'VOID') return { text: 'Void: the over was not bowled', tone: 'text-kb-mute' }
+  if (p.status === 'PENDING') return { text: 'Awaiting result', tone: 'text-kb-mute' }
   const runs = p.actualRuns ?? 0
   return {
     text: `${runs} run${runs === 1 ? '' : 's'} · +${p.points} point${p.points === 1 ? '' : 's'}`,
-    tone: p.points === 10 ? 'text-emerald-300' : p.points === 3 ? 'text-amber-300' : 'text-slate-300',
+    tone: p.points === 10 ? 'text-kb-online' : p.points === 3 ? 'text-kb-yellow' : 'text-kb-mute2',
   }
 }
 
 function PredictionHistory({ predictions }: { predictions: Prediction[] }) {
   return (
     <div className="flex flex-col gap-2">
-      <h4 className="text-sm font-semibold text-slate-200">Your predictions</h4>
-      <ul aria-label="Your predictions" className="flex flex-col divide-y divide-slate-800 text-sm">
+      <h4 className="text-base font-semibold">Your predictions</h4>
+      <ul aria-label="Your predictions" className="flex flex-col divide-y divide-kb-line text-label">
         {predictions.slice(0, 10).map((p) => {
           const result = resultText(p)
           return (
             <li key={p.id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 py-2">
-              <span className="text-slate-300">
-                {overLabel(p)} · picked <span className="font-medium text-slate-100">{p.bucket}</span>
+              <span className="text-kb-mute2">
+                {overLabel(p)} · picked <span className="font-semibold text-white">{p.bucket}</span>
               </span>
               <span className={result.tone}>{result.text}</span>
             </li>

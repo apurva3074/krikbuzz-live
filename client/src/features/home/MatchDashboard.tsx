@@ -27,10 +27,10 @@ export function MatchDashboard({ loadMatches, refreshMs, formatOptions }: MatchD
     <section aria-labelledby="home-matches" className="py-[clamp(52px,6.5vw,84px)]">
       <div className="mx-auto flex max-w-[1200px] flex-col gap-[clamp(32px,4vw,48px)] px-[clamp(16px,3.2vw,40px)]">
         <div className="flex flex-wrap items-end justify-between gap-x-8 gap-y-3">
-          <h2 id="home-matches" className="font-display text-[clamp(36px,4.2vw,54px)] leading-none font-bold tracking-[-0.005em]">
+          <h2 id="home-matches" className="font-display text-section leading-none font-bold tracking-[-0.005em]">
             Matches
           </h2>
-          <a href={MATCHES_HASH} className="text-[17px] font-semibold text-kb-green underline underline-offset-4 hover:text-kb-green-dark">
+          <a href={MATCHES_HASH} className="text-body font-semibold text-kb-green underline underline-offset-4 hover:text-kb-green-dark">
             Open the Match Centre
           </a>
         </div>
@@ -53,7 +53,7 @@ export function MatchDashboard({ loadMatches, refreshMs, formatOptions }: MatchD
         {state.kind === 'ready' && (
           <>
             {state.stale && (
-              <p role="status" className="-mb-4 text-[15px] text-kb-sub">
+              <p role="status" className="-mb-4 text-label text-kb-sub">
                 Couldn&apos;t refresh the scores. Showing the last update.
               </p>
             )}
@@ -72,9 +72,9 @@ function DashboardSections({ matches, formatOptions }: { matches: Match[]; forma
     const headingId = `home-${key}`
     return (
       <section key={key} aria-labelledby={headingId} className="flex flex-col gap-4">
-        <h3 id={headingId} className="flex items-center gap-3 font-display text-[30px] leading-none font-bold">
+        <h3 id={headingId} className="flex items-center gap-3 font-display text-stat leading-none font-bold">
           {key === 'live' && shown.length > 0 ? <LiveIndicator label={title} /> : title}
-          <span aria-hidden="true" className="rounded-full bg-kb-tab px-2.5 py-0.5 font-body text-[15px] font-semibold text-kb-sub">
+          <span aria-hidden="true" className="rounded-full bg-kb-tab px-2.5 py-0.5 font-body text-label font-semibold text-kb-sub">
             {shown.length}
           </span>
           <span className="sr-only">

@@ -23,8 +23,9 @@ const close = { code: 1006, reason: '', wasClean: false }
 describe('LiveSessionPanel', () => {
   it('renders the full scoreboard for a live, synchronised match', () => {
     renderPanel(sessionState({ live: demoLiveState(), connection: { kind: 'live' }, history: { kind: 'loaded' } }))
-    expect(screen.getByRole('status')).toHaveTextContent('Live')
-    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('Krikbuzz Live Demo Match')
+    expect(screen.getByRole('status')).toHaveTextContent('Live updates connected')
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('Coastal Comets v Highland Hawks')
+    expect(screen.getByRole('region', { name: 'Live match' })).toHaveTextContent('Krikbuzz Live Demo Match')
     expect(within(screen.getByRole('region', { name: 'Score' })).getByText('12/0')).toBeInTheDocument()
     expect(screen.getByRole('listitem', { name: 'Striker' })).toHaveTextContent('Comets Player 2')
     expect(screen.getByRole('listitem', { name: 'Non-striker' })).toHaveTextContent('Comets Player 1')
@@ -34,7 +35,7 @@ describe('LiveSessionPanel', () => {
 
   it('identifies the match from the summary before the first snapshot, without a score', () => {
     renderPanel(null)
-    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('Krikbuzz Live Demo Match')
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('Coastal Comets v Highland Hawks')
     expect(screen.getByRole('status')).toHaveTextContent('Connecting…')
     expect(screen.getByText('Waiting for the live snapshot…')).toBeInTheDocument()
     expect(screen.queryByRole('region', { name: 'Score' })).not.toBeInTheDocument()
@@ -90,12 +91,13 @@ describe('LiveSessionPanel', () => {
     expect(screen.getByText('No deliveries yet.')).toBeInTheDocument()
   })
 
-  it('stacks the batting and bowling cards on small screens and places them side by side from md', () => {
+  it('stacks the batting and bowling cards beside the score, wrapping below it on small screens', () => {
     renderPanel(sessionState({ live: demoLiveState(), connection: { kind: 'live' } }))
-    const grid = screen.getByRole('region', { name: 'Batting' }).parentElement!
-    expect(grid).toHaveClass('grid', 'md:grid-cols-2')
-    expect(grid).not.toHaveClass('grid-cols-2')
-    expect(within(grid).getByRole('region', { name: 'Bowling' })).toBeInTheDocument()
+    const crease = screen.getByRole('region', { name: 'Batting' }).parentElement!
+    expect(within(crease).getByRole('region', { name: 'Bowling' })).toBeInTheDocument()
+    const body = crease.parentElement!
+    expect(body).toHaveClass('flex', 'flex-wrap')
+    expect(within(body).getByRole('region', { name: 'Score' })).toBeInTheDocument()
   })
 })
 

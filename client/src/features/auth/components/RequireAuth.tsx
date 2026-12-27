@@ -11,6 +11,8 @@ export interface RequireAuthProps {
   /** What the page is, for the sign-in prompt: "your profile". */
   purpose: string
   children: (user: AuthUser) => ReactNode
+  /** The page's palette: the light pages of the new design, or the dark ones (default). */
+  tone?: 'dark' | 'light'
 }
 
 const button = 'inline-flex min-h-11 items-center justify-center rounded-md px-4 font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400'
@@ -21,13 +23,14 @@ const button = 'inline-flex min-h-11 items-center justify-center rounded-md px-4
  * checked, the visitor is not signed in, or the account lacks the role.
  * This only decides what the page shows; the API authorizes every request.
  */
-export function RequireAuth({ next, role, purpose, children }: RequireAuthProps) {
+export function RequireAuth({ next, role, purpose, children, tone = 'dark' }: RequireAuthProps) {
   const { state, retry } = useAuth()
+  const light = tone === 'light'
 
   if (state.status === 'unknown') {
     if (state.restoreError === null) {
       return (
-        <p role="status" className="text-slate-400">
+        <p role="status" className={light ? 'text-kb-sub' : 'text-slate-400'}>
           Checking your sign-in…
         </p>
       )
@@ -44,13 +47,13 @@ export function RequireAuth({ next, role, purpose, children }: RequireAuthProps)
 
   if (state.status === 'anonymous') {
     return (
-      <div className="flex flex-col items-start gap-4 rounded-xl border border-slate-800 bg-slate-900 p-6">
-        <p className="text-lg text-slate-200">Log in to see {purpose}.</p>
+      <div className={`flex flex-col items-start gap-4 rounded-[10px] p-6 ${light ? 'max-w-[560px] bg-white text-kb-ink' : 'border border-slate-800 bg-slate-900'}`}>
+        <p className={`text-lg ${light ? 'text-kb-sub' : 'text-slate-200'}`}>Log in to see {purpose}.</p>
         <div className="flex flex-wrap gap-3">
-          <a href={loginHash(next)} className={`${button} bg-white text-slate-950 hover:bg-emerald-400`}>
+          <a href={loginHash(next)} className={`${button} ${light ? 'bg-kb-yellow font-bold text-kb-ink hover:bg-kb-yellow-hover' : 'bg-white text-slate-950 hover:bg-emerald-400'}`}>
             Log in
           </a>
-          <a href={signupHash(next)} className={`${button} border border-slate-700 text-slate-100 hover:bg-slate-800`}>
+          <a href={signupHash(next)} className={`${button} ${light ? 'border-2 border-kb-green text-kb-green hover:bg-kb-hover' : 'border border-slate-700 text-slate-100 hover:bg-slate-800'}`}>
             Create a free account
           </a>
         </div>

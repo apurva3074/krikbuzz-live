@@ -34,7 +34,7 @@ export function MessageList({ messages, currentUserId }: MessageListProps) {
         const el = event.currentTarget
         atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
       }}
-      className="flex max-h-80 min-h-32 flex-col gap-2 overflow-y-auto overscroll-contain pr-1 sm:max-h-96"
+      className="flex max-h-80 min-h-32 flex-col gap-3 overflow-y-auto overscroll-contain pr-1 sm:max-h-96"
     >
       {messages.map((m) => {
         const own = m.user.id === currentUserId
@@ -44,18 +44,18 @@ export function MessageList({ messages, currentUserId }: MessageListProps) {
             key={m.seq}
             data-seq={m.seq}
             aria-current={own ? 'true' : undefined}
-            className={`max-w-[85%] rounded-lg border px-3 py-2 text-sm sm:max-w-[75%] ${own ? 'self-end border-emerald-800 bg-emerald-950/40' : 'self-start border-slate-800 bg-slate-950'}`}
+            className="flex max-w-[90%] flex-col items-start gap-[3px]"
           >
-            <div className="flex items-baseline gap-2 text-xs">
-              <span className={`truncate font-semibold ${own ? 'text-emerald-300' : 'text-slate-200'}`}>
+            <div className="flex items-baseline gap-2 text-sm text-kb-sub2">
+              <span className="truncate font-bold text-kb-ink">
                 {m.user.name}
-                {own && <span className="ml-1 font-normal text-emerald-400">(you)</span>}
+                {own && <span className="ml-1 font-normal">(you)</span>}
               </span>
-              <time dateTime={m.createdAt} title={fullFormat.format(date)} className="shrink-0 text-slate-500 tabular-nums">
+              <time dateTime={m.createdAt} title={fullFormat.format(date)} className="shrink-0 tabular-nums">
                 {timeFormat.format(date)}
               </time>
             </div>
-            <p className="mt-0.5 break-words whitespace-pre-wrap text-slate-100">{m.text}</p>
+            <p className={`max-w-full rounded-[10px] px-[13px] py-[7px] text-body leading-[1.4] max-sm:rounded-[4px_12px_12px_12px] max-sm:px-3 max-sm:py-1.5 max-sm:text-secondary break-words whitespace-pre-wrap ${own ? 'bg-[#dcefe3]' : 'bg-[#edf2ee]'}`}>{m.text}</p>
           </li>
         )
       })}

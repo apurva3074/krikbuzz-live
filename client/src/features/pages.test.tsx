@@ -39,15 +39,34 @@ describe('LeaderboardPage', () => {
     })
     renderAs(ASHA, <LeaderboardPage loadMatches={loadMatches} api={api} refreshMs={0} />)
 
-    const board = await screen.findByRole('list', { name: 'Leaderboard' })
-    expect(within(board).getAllByRole('listitem')[0]).toHaveTextContent('Ravi23 pts')
-    expect(await within(board).findByText('(you)')).toBeInTheDocument()
+    const board = await screen.findByRole('table', { name: 'Leaderboard' })
+    const [, first, second] = within(board).getAllByRole('row')
+    expect(first).toHaveTextContent('1Ravi23')
+    expect(second).toHaveTextContent('2AshaYou13')
+    expect(second).toHaveAttribute('aria-current', 'true')
     expect(api.leaderboard).toHaveBeenCalledWith('demo', expect.anything())
+    const place = screen.getByRole('region', { name: 'Your place' })
+    expect(place).toHaveTextContent('2nd13 pts')
+    expect(place).toHaveTextContent('10 points behind Ravi.')
     expect(screen.getByRole('link', { name: 'Predict the next over' })).toHaveAttribute('href', '#/matches/demo')
 
     await userEvent.selectOptions(screen.getByLabelText('Match'), 'old')
     expect(api.leaderboard).toHaveBeenLastCalledWith('old', expect.anything())
     expect(screen.getByRole('link', { name: 'Open in the Match Centre' })).toHaveAttribute('href', '#/matches/old')
+  })
+
+  it('sums every started match for the all-time table, and invites a visitor to log in', async () => {
+    const api = fakePredictionsApi({ board: leaderboard(10, [{ rank: 1, userId: 'user-ravi', name: 'Ravi', points: 23 }]) })
+    renderAs(null, <LeaderboardPage loadMatches={loadMatches} api={api} refreshMs={0} />)
+    await screen.findByRole('table', { name: 'Leaderboard' })
+    expect(screen.getByRole('region', { name: 'Your place' })).toHaveTextContent('Where would you rank?')
+    expect(screen.getByRole('link', { name: 'Log in' })).toHaveAttribute('href', '#/login?next=%2Fleaderboard')
+
+    await userEvent.click(screen.getByRole('button', { name: 'All time' }))
+    // The fake serves the same board for both started matches ('old' and 'demo'); the upcoming one is not asked.
+    expect(await screen.findByText('1 fan across 2 matches')).toBeInTheDocument()
+    expect(within(screen.getByRole('table', { name: 'Leaderboard' })).getAllByRole('row')[1]).toHaveTextContent('1Ravi46')
+    expect(api.leaderboard.mock.calls.map(([id]) => id)).not.toContain('next')
   })
 
   it('says when the leaderboard cannot be loaded', async () => {
@@ -76,21 +95,31 @@ describe('ProfilePage', () => {
     })
     renderAs(ASHA, <ProfilePage loadMatches={loadMatches} api={api} />)
 
-    expect(await screen.findByRole('heading', { level: 3, name: 'Asha' })).toBeInTheDocument()
-    expect(screen.getByText('asha@example.com')).toBeInTheDocument()
-    expect(screen.getByText('Fan')).toBeInTheDocument()
-    expect(screen.getByText('27 December 2026')).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { level: 2, name: 'Asha' })).toBeInTheDocument()
+    const account = screen.getByRole('region', { name: 'Account' })
+    expect(within(account).getByText('asha@example.com')).toBeInTheDocument()
+    expect(within(account).getByText('Fan')).toBeInTheDocument()
+    expect(within(account).getByText('December 2026')).toBeInTheDocument()
+    expect(within(account).getByRole('button', { name: 'Log out' })).toBeInTheDocument()
 
     // The fake returns the same predictions for both started matches; the upcoming one is not asked.
-    expect(await screen.findByText('26 points')).toBeInTheDocument()
+    expect(await screen.findByText('points in all')).toBeInTheDocument()
     expect(api.mine.mock.calls.map(([id]) => id).sort()).toEqual(['demo', 'old'])
-    const row = screen.getByRole('row', { name: /Krikbuzz Live Demo Match/ })
-    expect(within(row).getAllByRole('cell').map((c) => c.textContent)).toEqual(['3', '1', '1', '13'])
+    const totals = screen.getByLabelText('Your totals')
+    expect(totals).toHaveTextContent('calls made6')
+    expect(totals).toHaveTextContent('of finished calls right50%')
+
+    const row = screen.getAllByRole('row').find((r) => r.querySelector('a[href="#/matches/demo"]'))!
+    // Date, calls, right, next to it, points, rank.
+    expect(within(row).getAllByRole('cell').map((c) => c.textContent).slice(1)).toEqual(['3', '1', '1', '13', '–'])
+    expect(screen.getByRole('region', { name: 'This match' })).toHaveTextContent('You called 6–10 for over 4')
+    expect(within(screen.getByRole('region', { name: 'Recent calls' })).getAllByRole('listitem')).toHaveLength(6)
   })
 
   it('invites a user without predictions to make one', async () => {
     renderAs(ASHA, <ProfilePage loadMatches={loadMatches} api={fakePredictionsApi()} />)
-    expect(await screen.findByText(/haven.t made any predictions yet/)).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'No calls yet' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Make your first call' })).toHaveAttribute('href', '#/matches')
   })
 })
 

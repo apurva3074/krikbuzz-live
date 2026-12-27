@@ -17,7 +17,19 @@ export type ResultType = (typeof RESULT_TYPES)[number]
  * For the looping demo match this is the previous loop's result while the
  * current one is live.
  */
-export type MatchResult = { loopNo: number; summary: string } & (
+/** An innings total as the result stores it. */
+export interface InningsTotal {
+  runs: number
+  wickets: number
+  legalBalls: number
+}
+
+export type MatchResult = {
+  loopNo: number
+  summary: string
+  /** Each side's final innings total (team 1 batted first); null from a server that doesn't send them. */
+  totals: { team1: InningsTotal; team2: InningsTotal } | null
+} & (
   | { resultType: 'WON_BY_RUNS' | 'WON_BY_WICKETS'; winnerTeamId: string; margin: number }
   | { resultType: 'TIE'; winnerTeamId: null; margin: null }
 )

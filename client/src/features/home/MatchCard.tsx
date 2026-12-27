@@ -33,7 +33,7 @@ export function MatchCard({ match, formatOptions }: MatchCardProps) {
       aria-labelledby={titleId}
       className={`flex flex-col gap-4 rounded-[10px] bg-white p-[clamp(18px,2vw,24px)] ${live ? 'ring-2 ring-kb-red/70' : 'ring-1 ring-kb-rule'}`}
     >
-      <div className="flex items-center justify-between gap-3 text-[15px]">
+      <div className="flex items-center justify-between gap-3 text-label">
         {live ? <LiveIndicator /> : <span className="font-bold text-kb-ink">{view.label}</span>}
         {view.meta !== '' && <span className="truncate text-kb-sub2">{view.meta}</span>}
       </div>
@@ -41,32 +41,32 @@ export function MatchCard({ match, formatOptions }: MatchCardProps) {
       <h4 id={titleId} className="sr-only">
         {names === '' ? match.name : `${names}, ${view.label}`}
       </h4>
-      <p className="-mt-2 truncate text-[15px] text-kb-sub2" aria-hidden="true">
+      <p className="-mt-2 truncate text-label text-kb-sub2" aria-hidden="true">
         {match.name}
       </p>
 
       {view.sides.length === 0 ? (
-        <p className="font-display text-[27px] leading-[1.15] font-bold">Teams to be confirmed</p>
+        <p className="font-display text-player leading-[1.15] font-bold">Teams to be confirmed</p>
       ) : (
         <ul aria-label="Teams" className="flex flex-col gap-1.5">
           {view.sides.map((side) => (
             <li key={side.id} className="flex items-baseline gap-2.5">
-              <span className={`min-w-0 flex-1 truncate font-display text-[27px] leading-[1.15] font-bold ${view.status === 'COMPLETED' && !side.won && match.latestResult?.resultType !== 'TIE' ? 'text-kb-sub2' : ''}`}>
+              <span className={`min-w-0 flex-1 truncate font-display text-player leading-[1.15] font-bold ${view.status === 'COMPLETED' && !side.won && match.latestResult?.resultType !== 'TIE' ? 'text-kb-sub2' : ''}`}>
                 {side.name}
                 {side.batting && <span className="sr-only"> (batting)</span>}
                 {side.won && <span className="sr-only"> (won)</span>}
               </span>
               {side.batting && <span aria-hidden="true" title="Batting" className="size-2 shrink-0 self-center rounded-full bg-kb-green" />}
-              {side.detail !== null && <span className="text-[15px] whitespace-nowrap text-kb-sub2">{side.detail}</span>}
-              <span className="min-w-[74px] text-right font-display text-[29px] leading-[1.15] font-bold tabular-nums">{side.score ?? ''}</span>
+              {side.detail !== null && <span className="text-label whitespace-nowrap text-kb-sub2">{side.detail}</span>}
+              <span className="min-w-[74px] text-right font-display text-figure leading-[1.15] font-bold tabular-nums">{side.score ?? ''}</span>
             </li>
           ))}
         </ul>
       )}
 
       <div className="flex flex-col gap-1">
-        <p className={`text-[17px] leading-[1.4] ${view.status === 'COMPLETED' ? 'font-semibold' : ''}`}>{view.note}</p>
-        {view.previousResult !== null && <p className="text-[15px] text-kb-sub2">{view.previousResult}</p>}
+        <p className={`text-body leading-[1.4] ${view.status === 'COMPLETED' ? 'font-semibold' : ''}`}>{view.note}</p>
+        {view.previousResult !== null && <p className="text-label text-kb-sub2">{view.previousResult}</p>}
       </div>
 
       <a

@@ -36,7 +36,7 @@ export function HeroScoreboard({ state, previous, paused, onTogglePaused, picks,
         <button
           type="button"
           onClick={onTogglePaused}
-          className="ml-auto min-h-11 cursor-pointer rounded-md border border-kb-line3 bg-transparent px-3.5 text-[15px] font-semibold text-white hover:bg-kb-night2"
+          className="ml-auto min-h-11 cursor-pointer rounded-md border border-kb-line3 bg-transparent px-3.5 text-label font-semibold text-white hover:bg-kb-night2"
         >
           {paused ? 'Resume updates' : 'Pause updates'}
         </button>
@@ -44,17 +44,17 @@ export function HeroScoreboard({ state, previous, paused, onTogglePaused, picks,
 
       <div className="flex flex-wrap gap-x-[clamp(24px,3.2vw,40px)] gap-y-[30px] px-[clamp(18px,2.4vw,32px)] py-[26px]">
         <div className="flex max-w-[390px] flex-[1_1_270px] flex-col gap-3.5">
-          <h3 className={`${condensed} text-[34px] leading-none`}>Strikers</h3>
+          <h3 className={`${condensed} text-score-sm leading-none`}>Strikers</h3>
           <div role="img" aria-label={`Strikers ${state.runs} for ${state.wickets}`} className="flex items-center gap-1.5 [perspective:700px]">
             {score.split('').map((d, i) =>
               d === '/' ? (
-                <span key={i} className={`${condensed} inline-flex h-[clamp(84px,9vw,116px)] w-[clamp(24px,2.8vw,36px)] items-center justify-center text-[clamp(78px,8.5vw,110px)] leading-none text-kb-mute`}>
+                <span key={i} className={`${condensed} inline-flex h-[clamp(84px,9vw,116px)] w-[clamp(24px,2.8vw,36px)] items-center justify-center text-score-tile leading-none text-kb-mute`}>
                   /
                 </span>
               ) : (
                 <span
                   key={`${i}-${d}`}
-                  className={`${condensed} inline-flex h-[clamp(84px,9vw,116px)] w-[clamp(56px,6.3vw,80px)] origin-top items-center justify-center rounded-[5px] text-[clamp(78px,8.5vw,110px)] leading-none ${i > slash ? 'bg-kb-red text-white' : 'bg-white text-kb-ink'} ${d !== was[i] ? 'motion-safe:animate-[flip-in_420ms_ease-out]' : ''}`}
+                  className={`${condensed} inline-flex h-[clamp(84px,9vw,116px)] w-[clamp(56px,6.3vw,80px)] origin-top items-center justify-center rounded-[5px] text-score-tile leading-none ${i > slash ? 'bg-kb-red text-white' : 'bg-white text-kb-ink'} ${d !== was[i] ? 'motion-safe:animate-[flip-in_420ms_ease-out]' : ''}`}
                 >
                   {d}
                 </span>
@@ -68,8 +68,8 @@ export function HeroScoreboard({ state, previous, paused, onTogglePaused, picks,
               ['On course for', String(projected)],
             ].map(([label, value]) => (
               <div key={label}>
-                <dt className="text-[15px] text-kb-mute">{label}</dt>
-                <dd className={`${condensed} text-[30px] leading-[1.1]`}>{value}</dd>
+                <dt className="text-label text-kb-mute">{label}</dt>
+                <dd className={`${condensed} text-stat leading-[1.1]`}>{value}</dd>
               </div>
             ))}
           </dl>
@@ -83,22 +83,22 @@ export function HeroScoreboard({ state, previous, paused, onTogglePaused, picks,
                 {b.name}
                 {b.facing && ' (facing)'}
               </span>
-              <span className={`${condensed} text-[32px] leading-none`}>{b.runs}</span>
-              <span className="w-[72px] text-right text-[15px] text-kb-mute">{b.balls} balls</span>
+              <span className={`${condensed} text-card-title leading-none`}>{b.runs}</span>
+              <span className="w-[72px] text-right text-label text-kb-mute">{b.balls} balls</span>
             </div>
           ))}
           <h4 className="mt-3.5 text-base leading-7 font-medium text-kb-mute">Bowling for Titans</h4>
           <div className="flex items-baseline gap-3 py-2">
             <span className="flex-1 text-lg font-semibold">{state.bowler.name}</span>
-            <span className={`${condensed} text-[28px] leading-none`}>
+            <span className={`${condensed} text-figure leading-none`}>
               {state.bowler.wickets}/{state.bowler.runs}
             </span>
-            <span className="w-[72px] text-right text-[15px] text-kb-mute">{formatOvers(state.bowler.balls).replace(/\.0$/, '')} overs</span>
+            <span className="w-[72px] text-right text-label text-kb-mute">{formatOvers(state.bowler.balls).replace(/\.0$/, '')} overs</span>
           </div>
         </div>
 
         <div className="flex flex-[1_1_290px] flex-col gap-2">
-          <h4 className={`${condensed} mb-0.5 text-[30px] leading-[34px] text-kb-yellow`}>How many off over {target}?</h4>
+          <h4 className={`${condensed} mb-0.5 text-stat leading-[34px] text-kb-yellow`}>How many off over {target}?</h4>
           {RANGES.map((r, i) => {
             const on = mine === r.label
             return (
@@ -115,7 +115,7 @@ export function HeroScoreboard({ state, previous, paused, onTogglePaused, picks,
               </button>
             )
           })}
-          <p aria-live="polite" className="mt-0.5 min-h-[46px] text-[15px] leading-[23px] text-kb-mute2">
+          <p aria-live="polite" className="mt-0.5 min-h-[46px] text-label leading-[23px] text-kb-mute2">
             {callText(state, picks)}
           </p>
         </div>
@@ -128,7 +128,7 @@ export function HeroScoreboard({ state, previous, paused, onTogglePaused, picks,
             <BallChip key={i} ball={state.thisOver[i] ?? null} dark size="sm" />
           ))}
         </div>
-        <p className="flex min-h-12 flex-[1_1_280px] items-center text-[17px] leading-6">{latest && `${ballWord(latest.ball)}. ${latest.text}`}</p>
+        <p className="flex min-h-12 flex-[1_1_280px] items-center text-body leading-6">{latest && `${ballWord(latest.ball)}. ${latest.text}`}</p>
       </div>
     </article>
   )

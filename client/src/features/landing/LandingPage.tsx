@@ -8,7 +8,7 @@ import { usePreviewMatch } from './usePreviewMatch'
 export type LandingPageProps = MatchDashboardProps
 
 const wrap = 'mx-auto max-w-[1440px] px-[clamp(16px,2.5vw,32px)]'
-const sectionTitle = 'font-display text-[clamp(36px,4.2vw,54px)] leading-none font-bold tracking-[-0.005em] text-balance'
+const sectionTitle = 'font-display text-section leading-none font-bold tracking-[-0.005em] text-balance'
 
 /**
  * Home at `#/` (claudedesigns/Home, desktop-html). The scoreboard, delivery
@@ -22,26 +22,26 @@ export function LandingPage(dashboard: LandingPageProps) {
   const previous = previewAt(Math.max(0, preview.n - 1))
 
   return (
-    <div className="bg-kb-paper font-body text-[17px] leading-normal text-kb-ink">
+    <div className="bg-kb-paper font-body text-body leading-normal text-kb-ink">
       <section
         aria-labelledby="landing-title"
         className="bg-[repeating-linear-gradient(90deg,var(--color-kb-field)_0_80px,var(--color-kb-field2)_80px_160px)] pt-[calc(clamp(32px,3.8vw,48px)+80px)] pb-[clamp(36px,5vw,64px)]"
       >
         <div className={`${wrap} flex flex-col gap-[clamp(26px,3vw,38px)]`}>
           <div className="flex flex-wrap items-end gap-x-14 gap-y-6 text-white">
-            <h2 id="landing-title" className="flex-[1_1_300px] font-display text-[clamp(56px,8vw,104px)] leading-[0.88] font-extrabold tracking-[-0.01em]">
+            <h2 id="landing-title" className="flex-[1_1_300px] font-display text-hero leading-[0.88] font-extrabold tracking-[-0.01em]">
               Live cricket,{' '}
               <br />
               ball by ball.
             </h2>
             <div className="flex flex-[0_1_420px] flex-col items-start gap-[18px]">
-              <p className="text-[19px] leading-[1.45]">
+              <p className="text-intro leading-[1.45]">
                 Watch the scorecard update live, call the next over before it&apos;s bowled and chat with other fans. Watching is free, no
                 account needed.
               </p>
               <a
                 href={MATCHES_HASH}
-                className="inline-flex min-h-[52px] items-center justify-center rounded-md bg-kb-yellow px-6 text-[17px] font-bold text-kb-ink hover:bg-kb-yellow-hover focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-[#2f6bff]"
+                className="inline-flex min-h-[52px] items-center justify-center rounded-md bg-kb-yellow px-6 text-body font-bold text-kb-ink hover:bg-kb-yellow-hover focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-[#2f6bff]"
               >
                 Browse matches
               </a>
@@ -69,7 +69,7 @@ export function LandingPage(dashboard: LandingPageProps) {
 
       <footer className="bg-kb-night text-white">
         <div className={`${wrap} flex flex-wrap items-center gap-x-8 gap-y-3 py-[30px]`}>
-          <span className="text-[23px] font-bold tracking-[-0.02em]">Krickbuzz</span>
+          <span className="text-chip-lg font-bold tracking-[-0.02em]">Krickbuzz</span>
           <nav aria-label="Footer" className="flex flex-wrap gap-x-6 gap-y-1 text-base">
             <a href={MATCHES_HASH} className="leading-[44px] text-white underline underline-offset-4 hover:text-kb-mute2">
               Matches
@@ -81,7 +81,7 @@ export function LandingPage(dashboard: LandingPageProps) {
               Fan chat
             </a>
           </nav>
-          <span className="ml-auto text-[15px] text-kb-mute2">Real-time cricket, ball by ball.</span>
+          <span className="ml-auto text-label text-kb-mute2">Real-time cricket, ball by ball.</span>
         </div>
       </footer>
     </div>
@@ -112,7 +112,7 @@ function DeliveriesSection({ state }: { state: PreviewState }) {
                 <li key={f.over} className="flex min-h-[58px] items-start gap-4 border-b border-kb-rule2 py-4 last:border-b-transparent">
                   <BallChip ball={f.ball} dark={false} />
                   <div className="min-w-0">
-                    <div className="text-[17px] leading-[1.35] font-bold">
+                    <div className="text-body leading-[1.35] font-bold">
                       {f.over} {f.who}
                     </div>
                     <div className="text-base leading-[1.45] text-kb-sub">{f.text}</div>
@@ -125,8 +125,8 @@ function DeliveriesSection({ state }: { state: PreviewState }) {
           <div className="flex min-w-0 flex-[1_1_320px] flex-col gap-6">
             <div className="rounded-[10px] bg-white px-[clamp(18px,2.2vw,28px)] py-6">
               <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
-                <h3 className="font-display text-[28px] leading-[1.1] font-bold">Runs in each over</h3>
-                <span className="inline-flex items-center gap-[7px] text-[15px] text-kb-sub">
+                <h3 className="font-display text-figure leading-[1.1] font-bold">Runs in each over</h3>
+                <span className="inline-flex items-center gap-[7px] text-label text-kb-sub">
                   <span aria-hidden="true" className="size-2.5 rounded-full bg-kb-red" />
                   Wicket
                 </span>
@@ -147,7 +147,7 @@ function DeliveriesSection({ state }: { state: PreviewState }) {
             </div>
 
             <div className="flex flex-1 flex-col gap-[18px] rounded-[10px] bg-white px-[clamp(18px,2.2vw,28px)] py-6">
-              <h3 className="font-display text-[28px] leading-[1.1] font-bold">Fan chat</h3>
+              <h3 className="font-display text-figure leading-[1.1] font-bold">Fan chat</h3>
               <ul className="m-0 flex list-none flex-col gap-3.5 p-0">
                 {CHAT.map((c) => (
                   <li key={c.who} className="flex flex-col gap-[3px]">
@@ -183,12 +183,12 @@ function HowPredictionsWork() {
     <section aria-labelledby="home-predict" className="bg-kb-yellow py-[clamp(52px,6.5vw,84px)]">
       <div className={`${wrap} flex flex-col gap-[clamp(32px,4vw,48px)]`}>
         <div className="flex flex-wrap items-center justify-between gap-x-10 gap-y-[22px]">
-          <h2 id="home-predict" className="flex-[1_1_300px] font-display text-[clamp(44px,6vw,78px)] leading-[0.92] font-bold tracking-[-0.005em] text-balance">
+          <h2 id="home-predict" className="flex-[1_1_300px] font-display text-feature-title leading-[0.92] font-bold tracking-[-0.005em] text-balance">
             Call the next over before it&apos;s bowled
           </h2>
           <a
             href={destinationHash('/predictions')}
-            className="inline-flex min-h-[52px] items-center justify-center rounded-md bg-kb-ink px-6 text-[17px] font-bold text-white hover:bg-kb-night2"
+            className="inline-flex min-h-[52px] items-center justify-center rounded-md bg-kb-ink px-6 text-body font-bold text-white hover:bg-kb-night2"
           >
             Make a prediction
           </a>
@@ -200,15 +200,15 @@ function HowPredictionsWork() {
                 {s.balls.map((b, i) => (
                   <span
                     key={i}
-                    className={`inline-flex size-10 items-center justify-center rounded-full border-2 font-display text-[22px] leading-none font-bold ${b === null ? 'border-kb-yellow-line bg-transparent' : 'border-kb-ink bg-kb-ink text-white'}`}
+                    className={`inline-flex size-10 items-center justify-center rounded-full border-2 font-display text-chip leading-none font-bold ${b === null ? 'border-kb-yellow-line bg-transparent' : 'border-kb-ink bg-kb-ink text-white'}`}
                   >
                     {b === null ? '' : b === 0 ? '•' : b}
                   </span>
                 ))}
-                {s.total !== undefined && <span className="ml-1.5 font-display text-[26px] font-bold whitespace-nowrap">= {s.total}</span>}
+                {s.total !== undefined && <span className="ml-1.5 font-display text-callout font-bold whitespace-nowrap">= {s.total}</span>}
               </div>
-              <h3 className="mt-1.5 font-display text-[28px] leading-[1.05] font-bold">{s.title}</h3>
-              <p className="max-w-[34ch] text-[17px] leading-normal">{s.text}</p>
+              <h3 className="mt-1.5 font-display text-figure leading-[1.05] font-bold">{s.title}</h3>
+              <p className="max-w-[34ch] text-body leading-normal">{s.text}</p>
             </li>
           ))}
         </ol>
@@ -243,7 +243,7 @@ function JoinSection() {
           <p className="max-w-[42ch] text-lg text-kb-sub">Every score is open to everyone. Sign up, also free, when you want to predict and chat.</p>
           <a
             href={signupHash('/matches')}
-            className="inline-flex min-h-[52px] items-center justify-center rounded-md bg-kb-green px-6 text-[17px] font-bold text-white hover:bg-kb-green-dark"
+            className="inline-flex min-h-[52px] items-center justify-center rounded-md bg-kb-green px-6 text-body font-bold text-white hover:bg-kb-green-dark"
           >
             Create a free account
           </a>
@@ -264,13 +264,13 @@ function JoinSection() {
           </thead>
           <tbody>
             {FEATURES.map((f, i) => {
-              const cell = `py-4 text-[17px] ${i < FEATURES.length - 1 ? 'border-b border-kb-rule' : ''}`
+              const cell = `py-4 text-body ${i < FEATURES.length - 1 ? 'border-b border-kb-rule' : ''}`
               return (
                 <tr key={f.label}>
                   <th scope="row" className={`${cell} text-left font-medium`}>
                     {f.label}
                   </th>
-                  <td className={`${cell} text-center`}>{f.anonymous ? <Included /> : <span className="text-[15px] text-kb-sub2">No</span>}</td>
+                  <td className={`${cell} text-center`}>{f.anonymous ? <Included /> : <span className="text-label text-kb-sub2">No</span>}</td>
                   <td className={`${cell} text-center`}>
                     <Included />
                   </td>

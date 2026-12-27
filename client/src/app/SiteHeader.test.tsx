@@ -16,24 +16,18 @@ function renderHeader(options: Parameters<typeof authSetup>[0] = { token: null }
   const { store } = authSetup(options)
   render(
     <AuthProvider store={store}>
-      <SiteHeader checkHealth={() => Promise.resolve({ status: 'ok' })} />
+      <SiteHeader />
     </AuthProvider>,
   )
 }
 
 describe('SiteHeader', () => {
-  it('shows the logo, the main links with the current page marked, and the account links', () => {
+  it('shows only the logo, a profile button and the menu button', () => {
     renderHeader()
     expect(screen.getByRole('heading', { level: 1, name: 'Krickbuzz' })).toBeInTheDocument()
-    const main = screen.getByRole('navigation', { name: 'Main' })
-    expect(within(main).getByRole('link', { name: /Match Centre/ })).toHaveAttribute('aria-current', 'page')
-    expect(within(main).getByRole('link', { name: 'Leaderboard' })).toHaveAttribute('href', '#/leaderboard')
-    expect(within(main).getByRole('link', { name: 'Profile' })).toHaveAttribute('href', '#/profile')
-    expect(within(main).queryByRole('link', { name: 'Admin' })).not.toBeInTheDocument()
-    expect(within(screen.getByRole('navigation', { name: 'Account' })).getByRole('link', { name: 'Login' })).toHaveAttribute(
-      'href',
-      '#/login?next=%2Fmatches',
-    )
+    expect(screen.queryByRole('navigation', { name: 'Main' })).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Log in or sign up' })).toHaveAttribute('href', '#/login?next=%2Fmatches')
+    expect(screen.getByRole('button', { name: 'Open menu' })).toBeInTheDocument()
   })
 
   it('opens the menu panel, closes it with Escape and returns focus to the menu button', async () => {
@@ -60,15 +54,17 @@ describe('SiteHeader', () => {
     expect(window.location.hash).toBe('#/leaderboard')
   })
 
-  it('marks Match Centre for one match and its sections', () => {
+  it('marks Match Centre for one match and its sections', async () => {
     window.location.hash = '#/matches/demo'
     renderHeader()
-    expect(within(screen.getByRole('navigation', { name: 'Main' })).getByRole('link', { name: /Match Centre/ })).toHaveAttribute('aria-current', 'page')
+    await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+    expect(within(screen.getByRole('navigation', { name: 'Menu' })).getByRole('link', { name: /Match Centre/ })).toHaveAttribute('aria-current', 'page')
   })
 
   it('shows the Admin link to admins only', async () => {
     renderHeader({ token: TOKEN, api: { getMe: async () => ({ ...ASHA, role: 'ADMIN' }) } })
-    const main = screen.getByRole('navigation', { name: 'Main' })
-    expect(await within(main).findByRole('link', { name: 'Admin' })).toHaveAttribute('href', '#/admin')
+    await screen.findByRole('link', { name: 'Your profile' })
+    await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+    expect(within(screen.getByRole('navigation', { name: 'Menu' })).getByRole('link', { name: 'Admin' })).toHaveAttribute('href', '#/admin')
   })
 })

@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react'
+import { act, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
@@ -70,25 +70,23 @@ function expectSameLiveSession(t: Awaited<ReturnType<typeof renderApp>>) {
 }
 
 describe('App: authentication and the public live match', () => {
-  it('anonymous visitors see Login and Sign Up, and the live match without logging in', async () => {
+  it('anonymous visitors see a log-in button, and the live match without logging in', async () => {
     const t = await renderApp()
-    const account = screen.getByRole('navigation', { name: 'Account' })
-    expect(account).toHaveTextContent('Login')
-    expect(account).toHaveTextContent('Sign Up')
+    expect(screen.getByRole('link', { name: 'Log in or sign up' })).toBeInTheDocument()
     expect(screen.getByRole('region', { name: 'Live match' })).toBeInTheDocument()
     expectSameLiveSession(t)
   })
 
-  it('restores a stored session at startup: the header shows the name and Logout', async () => {
+  it('restores a stored session at startup: the header shows a profile link', async () => {
     await renderApp(TOKEN)
-    expect(await screen.findByText('Signed in as', { exact: false })).toHaveTextContent('Signed in as Asha')
-    expect(screen.getByRole('button', { name: 'Logout' })).toBeInTheDocument()
-    expect(screen.queryByRole('navigation', { name: 'Account' })).not.toBeInTheDocument()
+    expect(await screen.findByRole('link', { name: 'Your profile' })).toHaveAttribute('href', '#/profile')
+    expect(screen.getByRole('link', { name: 'Your profile' })).toHaveAttribute('title', 'Asha')
+    expect(screen.queryByRole('link', { name: 'Log in or sign up' })).not.toBeInTheDocument()
   })
 
   it('logging in and out changes the header but never interrupts the live WebSocket session', async () => {
     const t = await renderApp()
-    await userEvent.click(screen.getByRole('link', { name: 'Login' }))
+    await userEvent.click(screen.getByRole('link', { name: 'Log in or sign up' }))
     expect(await screen.findByRole('heading', { name: 'Log in' })).toBeInTheDocument()
     expect(window.location.hash).toBe('#/login?next=%2Fmatches')
     expectSameLiveSession(t) // the match page stays mounted under the login page
@@ -96,15 +94,15 @@ describe('App: authentication and the public live match', () => {
     await userEvent.type(screen.getByLabelText('Email', { selector: 'input' }), 'asha@example.com')
     await userEvent.type(screen.getByLabelText('Password', { selector: 'input' }), 'secret-password')
     await userEvent.click(screen.getByRole('button', { name: 'Log in' }))
-    expect(await screen.findByRole('button', { name: 'Logout' })).toBeInTheDocument()
-    expect(screen.getByText('Signed in as', { exact: false })).toHaveTextContent(ASHA.name)
+    expect(await screen.findByRole('link', { name: 'Your profile' })).toHaveAttribute('title', ASHA.name)
     expect(screen.queryByRole('heading', { name: 'Log in' })).not.toBeInTheDocument()
     expect(t.auth.storage.data.get('krickbuzz.accessToken')).toBe(TOKEN)
     expect(window.location.hash).toBe('#/matches')
     expectSameLiveSession(t)
 
-    await userEvent.click(screen.getByRole('button', { name: 'Logout' }))
-    expect(await screen.findByRole('navigation', { name: 'Account' })).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+    await userEvent.click(within(screen.getByRole('dialog', { name: 'Menu' })).getAllByRole('button', { name: 'Log out' })[0]!)
+    expect(await screen.findByRole('link', { name: 'Log in or sign up' })).toBeInTheDocument()
     expect(t.auth.storage.data.has('krickbuzz.accessToken')).toBe(false)
     expectSameLiveSession(t)
   })
@@ -117,20 +115,21 @@ describe('App: authentication and the public live match', () => {
     await userEvent.type(screen.getByLabelText('Email', { selector: 'input' }), 'asha@example.com')
     await userEvent.type(screen.getByLabelText('Password', { selector: 'input' }), 'secret-password')
     await userEvent.click(screen.getByRole('button', { name: 'Log in' }))
-    await screen.findByRole('button', { name: 'Logout' })
+    await screen.findByRole('link', { name: 'Your profile' })
     expect(window.location.hash).toBe('#/predictions')
   })
 
-  it('signup from the header logs the new user in on the public match page', async () => {
+  it('signup from the menu logs the new user in on the public match page', async () => {
     const t = await renderApp()
-    await userEvent.click(screen.getByRole('link', { name: 'Sign Up' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+    await userEvent.click(within(screen.getByRole('dialog', { name: 'Menu' })).getByRole('link', { name: 'Join free' }))
     await screen.findByRole('heading', { name: 'Create your account' })
     await userEvent.type(screen.getByLabelText('Name', { selector: 'input' }), 'Asha')
     await userEvent.type(screen.getByLabelText('Email', { selector: 'input' }), 'asha@example.com')
     await userEvent.type(screen.getByLabelText('Password', { selector: 'input' }), 'secret-password')
     await userEvent.type(screen.getByLabelText('Confirm password', { selector: 'input' }), 'secret-password')
     await userEvent.click(screen.getByRole('button', { name: 'Sign up' }))
-    expect(await screen.findByRole('button', { name: 'Logout' })).toBeInTheDocument()
+    expect(await screen.findByRole('link', { name: 'Your profile' })).toBeInTheDocument()
     expect(window.location.hash).toBe('#/matches')
     expectSameLiveSession(t)
   })

@@ -7,7 +7,7 @@ import type { BallEvent } from '../../../api/types/ball'
 import type { Match } from '../../../api/types/match'
 import { openingBalls } from '../../../test/fixtures/innings'
 import { READY_AFTER_OPENING_OVER, readyMessage, socketRecorder } from '../../../test/fixtures/live'
-import { COMPLETED_MATCH, DEMO_MATCH, demoLiveState, fakeSessionFactory, UPCOMING_MATCH } from '../../../test/fixtures/session'
+import { COMPLETED_MATCH, DEMO_MATCH, demoLiveState, fakeSessionFactory, SECOND_LIVE_MATCH, UPCOMING_MATCH } from '../../../test/fixtures/session'
 import type { LoadMatches } from '../hooks/useMatches'
 import { LiveMatchSession } from '../live/session'
 import { LiveMatchPage } from './LiveMatchPage'
@@ -77,7 +77,7 @@ describe('LiveMatchPage: following a match', () => {
     expect(within(score).getByText('Overs').nextElementSibling).toHaveTextContent('1.0')
     expect(within(score).getByText('Run rate').nextElementSibling).toHaveTextContent('12.00')
     expect(panel).toHaveTextContent('Coastal Comets')
-    expect(panel).toHaveTextContent('Innings 1')
+    expect(panel).toHaveTextContent('Coastal Comets batting, 1st innings')
   })
 
   it('shows reconnecting, gap and history-failed states', async () => {
@@ -107,12 +107,12 @@ describe('LiveMatchPage: following a match', () => {
   })
 
   it('switching matches disposes the old session; the old one can no longer change the page', async () => {
-    const { fake } = await renderPage([DEMO_MATCH, COMPLETED_MATCH])
+    const { fake } = await renderPage([DEMO_MATCH, SECOND_LIVE_MATCH])
     const demo = fake.latest()
     await userEvent.click(screen.getByRole('button', { name: /Cup Final/ }))
     expect(demo).toMatchObject({ disposed: true, listenerCount: 0 })
     expect(fake.active().map((session) => session.matchId)).toEqual(['final'])
-    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('Cup Final')
+    expect(screen.getByRole('region', { name: 'Live match' })).toHaveTextContent('Cup Final')
 
     act(() => demo.emit({ live: demoLiveState(), connection: { kind: 'live' } }))
     expect(screen.getByRole('status')).toHaveTextContent('Connecting…')
@@ -120,7 +120,7 @@ describe('LiveMatchPage: following a match', () => {
   })
 
   it('selecting the same match again does not create another session', async () => {
-    const { fake } = await renderPage([DEMO_MATCH, COMPLETED_MATCH])
+    const { fake } = await renderPage([DEMO_MATCH, SECOND_LIVE_MATCH])
     await userEvent.click(screen.getByRole('button', { name: /Krikbuzz Live Demo Match/ }))
     await userEvent.click(screen.getByRole('button', { name: /Krikbuzz Live Demo Match/ }))
     expect(fake.sessions).toHaveLength(1)
@@ -154,7 +154,7 @@ describe('LiveMatchPage with the real LiveMatchSession (fake sockets)', () => {
         <LiveMatchPage loadMatches={matchesLoader.load} createSession={createSession} />
       </StrictMode>,
     )
-    await matchesLoader.resolve([DEMO_MATCH, COMPLETED_MATCH])
+    await matchesLoader.resolve([DEMO_MATCH, SECOND_LIVE_MATCH])
     await act(async () => {}) // the session connects on a microtask
 
     // The StrictMode effect re-run disposed the first session before it opened a socket.
@@ -198,7 +198,7 @@ describe('LiveMatchPage: the match in the route', () => {
     const matchesLoader = loader()
     const page = (id: string | null) => <LiveMatchPage loadMatches={matchesLoader.load} createSession={fake.factory} matchId={id} onSelectMatch={onSelectMatch} />
     const { rerender } = render(page(matchId))
-    await matchesLoader.resolve([DEMO_MATCH, COMPLETED_MATCH])
+    await matchesLoader.resolve([DEMO_MATCH, SECOND_LIVE_MATCH])
     return { fake, rerender: (id: string | null) => rerender(page(id)), onSelectMatch }
   }
 
@@ -230,5 +230,19 @@ describe('LiveMatchPage: the match in the route', () => {
     expect(fake.sessions).toHaveLength(0)
     await userEvent.click(screen.getByRole('button', { name: 'Show the live match' }))
     expect(fake.active().map((session) => session.matchId)).toEqual(['demo'])
+  })
+})
+
+describe('LiveMatchPage: a completed match', () => {
+  it('shows the scorecard instead of following it live', async () => {
+    const fake = fakeSessionFactory()
+    const matchesLoader = loader()
+    const loadBalls = vi.fn(async () => [])
+    render(<LiveMatchPage loadMatches={matchesLoader.load} createSession={fake.factory} matchId="final" loadBalls={loadBalls} />)
+    await matchesLoader.resolve([DEMO_MATCH, COMPLETED_MATCH])
+    expect(screen.getByRole('heading', { name: 'Scorecard' })).toBeInTheDocument()
+    expect(await screen.findByText('No ball-by-ball data')).toBeInTheDocument()
+    expect(loadBalls).toHaveBeenCalledWith('final', expect.any(AbortSignal))
+    expect(fake.sessions).toHaveLength(0)
   })
 })

@@ -9,7 +9,7 @@
  * change does not break the client.
  */
 import { EXTRA_TYPES, WICKET_TYPES, type BallEvent, type ExtraType } from './types/ball'
-import { MATCH_FORMATS, MATCH_STATUSES, RESULT_TYPES, type Match, type MatchResult, type MatchScore, type NoMatchScore, type Team } from './types/match'
+import { MATCH_FORMATS, MATCH_STATUSES, RESULT_TYPES, type InningsTotal, type Match, type MatchResult, type MatchScore, type NoMatchScore, type Team } from './types/match'
 import {
   field,
   invalid,
@@ -76,15 +76,21 @@ export function parseMatchResult(value: unknown, path: string, teams: readonly T
   const resultType = readOneOf(field(record, 'resultType', path), `${path}.resultType`, RESULT_TYPES)
   const winnerTeamId = readNullable(field(record, 'winnerTeamId', path), `${path}.winnerTeamId`, readId)
   const margin = readNullable(field(record, 'margin', path), `${path}.margin`, (v, p) => readInt(v, p, 1))
+  const totals = record.team1 === undefined && record.team2 === undefined ? null : { team1: parseTotal(record.team1, `${path}.team1`), team2: parseTotal(record.team2, `${path}.team2`) }
   if (resultType === 'TIE') {
     if (winnerTeamId !== null || margin !== null) invalid(path, 'a TIE must have a null winnerTeamId and margin')
-    return { loopNo, summary, resultType, winnerTeamId: null, margin: null }
+    return { loopNo, summary, totals, resultType, winnerTeamId: null, margin: null }
   }
   if (winnerTeamId === null || margin === null) invalid(path, `${resultType} must have a winnerTeamId and a margin`)
   if (teams.length > 0 && !teams.some((team) => team.id === winnerTeamId)) {
     invalid(`${path}.winnerTeamId`, `must be one of the match's teams, got ${JSON.stringify(winnerTeamId)}`)
   }
-  return { loopNo, summary, resultType, winnerTeamId, margin }
+  return { loopNo, summary, totals, resultType, winnerTeamId, margin }
+}
+
+function parseTotal(value: unknown, path: string): InningsTotal {
+  const raw = readRecord(value, path)
+  return { runs: readCount(raw.runs, `${path}.runs`), wickets: readCount(raw.wickets, `${path}.wickets`), legalBalls: readCount(raw.legalBalls, `${path}.legalBalls`) }
 }
 
 export function parseMatch(value: unknown, path: string): Match {

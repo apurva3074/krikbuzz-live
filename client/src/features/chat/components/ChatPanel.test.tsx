@@ -37,21 +37,38 @@ async function renderChat(options: { signedIn?: boolean; api?: ReturnType<typeof
 }
 
 const items = () => within(screen.getByRole('log', { name: 'Chat messages' })).getAllByRole('listitem')
+const EMPTY = 'No new messages since you joined. Say hello!'
+/** Sends live messages over the socket, as other fans would after the viewer joined. */
+const emit = (channel: ReturnType<typeof chatChannel>, ...messages: ReturnType<typeof chatMessage>[]) =>
+  act(() => {
+    for (const message of messages) channel.emit(message)
+  })
 const shownSeqs = () => items().map((li) => Number(li.dataset.seq))
 
 describe('ChatPanel: reading (public)', () => {
-  it('shows the history oldest first, with sender names and timestamps', async () => {
-    await renderChat()
-    expect(shownSeqs()).toEqual([1, 2, 3])
-    const first = items()[0]!
-    expect(first).toHaveTextContent('Ben')
-    expect(first).toHaveTextContent('Message 1')
-    expect(within(first).getByText((_, el) => el?.tagName === 'TIME')).toHaveAttribute('dateTime', chatMessage(1).createdAt)
+  it('shows only messages sent after joining, never the earlier history', async () => {
+    const { fake, channel } = await renderChat({ api: fakeChatApi(range(1, 3)) })
+    expect(fake.page).toHaveBeenCalledWith('demo', { limit: 1 }, expect.anything())
+    expect(screen.getByText(EMPTY)).toBeInTheDocument()
+    expect(screen.queryByText('Message 1')).not.toBeInTheDocument()
+    expect(screen.queryByText('Message 3')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Load earlier messages' })).not.toBeInTheDocument()
+    emit(channel, chatMessage(4))
+    expect(shownSeqs()).toEqual([4])
   })
 
-  it('shows the empty state', async () => {
+  it('shows new messages with sender names and timestamps', async () => {
+    const { channel } = await renderChat()
+    emit(channel, chatMessage(5))
+    const first = items()[0]!
+    expect(first).toHaveTextContent('Ben')
+    expect(first).toHaveTextContent('Message 5')
+    expect(within(first).getByText((_, el) => el?.tagName === 'TIME')).toHaveAttribute('dateTime', chatMessage(5).createdAt)
+  })
+
+  it('shows the empty state in an empty chat', async () => {
     await renderChat({ api: fakeChatApi([]) })
-    expect(screen.getByText('No messages yet. Start the conversation!')).toBeInTheDocument()
+    expect(screen.getByText(EMPTY)).toBeInTheDocument()
   })
 
   it('shows a load error with a working retry', async () => {
@@ -61,24 +78,14 @@ describe('ChatPanel: reading (public)', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('The chat could not be loaded.')
     await userEvent.click(screen.getByRole('button', { name: 'Retry' }))
     await flush()
-    expect(shownSeqs()).toEqual([1, 2])
+    expect(screen.getByText(EMPTY)).toBeInTheDocument()
   })
 
   it('renders message text as plain text, never HTML', async () => {
-    await renderChat({ api: fakeChatApi([chatMessage(1, { text: '<img src=x onerror=alert(1)><b>bold</b>' })]) })
+    const { channel } = await renderChat({ api: fakeChatApi([]) })
+    emit(channel, chatMessage(1, { text: '<img src=x onerror=alert(1)><b>bold</b>' }))
     expect(items()[0]).toHaveTextContent('<img src=x onerror=alert(1)><b>bold</b>')
     expect(items()[0]!.querySelector('img, b')).toBeNull()
-  })
-
-  it('loads earlier messages', async () => {
-    const fake = fakeChatApi(range(1, 60))
-    await renderChat({ api: fake })
-    expect(shownSeqs()[0]).toBe(11)
-    await userEvent.click(screen.getByRole('button', { name: 'Load earlier messages' }))
-    await flush()
-    expect(fake.page).toHaveBeenCalledWith('demo', { before: 11 }, expect.anything())
-    expect(shownSeqs()[0]).toBe(1)
-    expect(screen.queryByRole('button', { name: 'Load earlier messages' })).not.toBeInTheDocument()
   })
 
   it('visitors can read and get a login prompt instead of the composer', async () => {
@@ -88,11 +95,12 @@ describe('ChatPanel: reading (public)', () => {
   })
 
   it('uses a scrollable, height-limited log that fits small screens', async () => {
-    await renderChat()
+    const { channel } = await renderChat()
+    emit(channel, chatMessage(4))
     const log = screen.getByRole('log', { name: 'Chat messages' })
     expect(log.className).toMatch(/overflow-y-auto/)
     expect(log.className).toMatch(/max-h-80/)
-    expect(items()[0]!.className).toMatch(/max-w-\[85%\]/)
+    expect(items()[0]!.className).toMatch(/max-w-\[90%\]/)
   })
 })
 
@@ -104,7 +112,7 @@ describe('ChatPanel: live messages', () => {
       channel.emit(chatMessage(4))
       channel.emit(chatMessage(2))
     })
-    expect(shownSeqs()).toEqual([1, 2, 3, 4])
+    expect(shownSeqs()).toEqual([4])
   })
 
   it('recovers missed messages when a gap appears', async () => {
@@ -115,7 +123,7 @@ describe('ChatPanel: live messages', () => {
     await act(async () => channel.emit(chatMessage(6)))
     await flush()
     expect(fake.page).toHaveBeenCalledWith('demo', { after: 3, limit: 100 }, expect.anything())
-    expect(shownSeqs()).toEqual([1, 2, 3, 4, 5, 6])
+    expect(shownSeqs()).toEqual([4, 5, 6])
   })
 
   it('shows a reconnecting indicator and catches up after the socket is live again', async () => {
@@ -128,7 +136,7 @@ describe('ChatPanel: live messages', () => {
     await rerender({ kind: 'live' })
     expect(screen.queryByText(/Reconnecting/)).not.toBeInTheDocument()
     expect(fake.page).toHaveBeenCalledWith('demo', { after: 3, limit: 100 }, expect.anything())
-    expect(shownSeqs()).toEqual([1, 2, 3, 4, 5])
+    expect(shownSeqs()).toEqual([4, 5])
   })
 })
 
@@ -149,7 +157,7 @@ describe('ChatPanel: sending', () => {
     expect(fake.send).toHaveBeenCalledWith('demo', 'What a catch!')
     expect(box).toHaveValue('')
     act(() => channel.emit(fake.state.messages.at(-1)!))
-    expect(shownSeqs()).toEqual([1, 2, 3, 4])
+    expect(shownSeqs()).toEqual([4])
     const own = items().at(-1)!
     expect(own).toHaveAttribute('aria-current', 'true')
     expect(own).toHaveTextContent('Asha(you)')
