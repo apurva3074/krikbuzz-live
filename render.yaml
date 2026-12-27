@@ -2,13 +2,16 @@
 # The website is deployed separately on Vercel (client/vercel.json).
 services:
   - type: web
-    name: krikbuzz-api
+    name: krikbuzz-live-api
     runtime: node
     rootDir: server
     plan: free
+    # Near the Neon database (ap-southeast-1).
+    region: singapore
     # Dev dependencies (TypeScript, Prisma CLI) are needed to build; migrations
-    # are applied on every deploy (a no-op when there are none).
-    buildCommand: npm ci --include=dev && npm run build && npx prisma migrate deploy
+    # are applied on every deploy (a no-op when there are none) over the direct,
+    # non-pooled Neon URL in MIGRATE_DATABASE_URL.
+    buildCommand: npm ci --include=dev && npm run build && DATABASE_URL=$MIGRATE_DATABASE_URL npx prisma migrate deploy
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
@@ -22,14 +25,20 @@ services:
       # Set these in the Render dashboard (never commit them):
       - key: DATABASE_URL
         sync: false
+      # Direct (non-pooled) URL used only by the build's migrations.
+      - key: MIGRATE_DATABASE_URL
+        sync: false
+      # Leave DIRECT_DATABASE_URL unset to keep the match simulator off; set it
+      # to the direct URL to run the simulator (see server/.env.example).
       - key: DIRECT_DATABASE_URL
         sync: false
       - key: JWT_SECRET
         generateValue: true
       - key: WS_ALLOWED_ORIGINS
         sync: false
+      # "off" until an OpenAI provider is added.
       - key: AI_PROVIDER
-        sync: false
+        value: "off"
       - key: GROQ_API_KEY
         sync: false
       - key: GEMINI_API_KEY
