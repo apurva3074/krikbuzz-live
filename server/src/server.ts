@@ -14,6 +14,7 @@ import { createPlayerDirectory } from "./modules/teams/players.directory.js";
 import { startServer } from "./startServer.js";
 import { createAiClientFromEnv, describeAiProvider } from "./modules/ai/ai.factory.js";
 import { createCommentaryQueue } from "./modules/commentary/commentary.queue.js";
+import { shouldComment } from "./modules/commentary/commentary.selection.js";
 import { createCommentaryRepository } from "./modules/commentary/commentary.repository.js";
 
 /** Error class and code only (e.g. "Error (EADDRINUSE)"); never messages or values. */
@@ -48,8 +49,14 @@ try {
     repository: simulatorRepository,
     random: Math.random,
     retryRandom: Math.random,
-    // Queues AI commentary for each committed ball; returns at once and can never delay or fail a tick.
-    onDeliveryPersisted: commentaryQueue === null ? undefined : (delivery) => commentaryQueue.enqueue(delivery),
+    // Queues AI commentary for committed balls (all, or only key ones: COMMENTARY_BALLS);
+    // returns at once and can never delay or fail a tick.
+    onDeliveryPersisted:
+      commentaryQueue === null
+        ? undefined
+        : (delivery) => {
+            if (shouldComment(env.COMMENTARY_BALLS, delivery)) commentaryQueue.enqueue(delivery);
+          },
   });
 
   // Initialises the login dummy hash BEFORE the server accepts requests.
