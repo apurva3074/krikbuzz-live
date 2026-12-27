@@ -47,7 +47,7 @@ describe('PredictionPanel: anonymous visitors', () => {
   it('shows the feature with the three buckets, requires login, and links to Login', async () => {
     const { api } = await renderPanel()
     expect(screen.getByRole('heading', { name: 'Predict the over' })).toBeInTheDocument()
-    expect(screen.getByText('Innings 1, over 2')).toBeInTheDocument()
+    expect(screen.getByText('How many runs off over 2?')).toBeInTheDocument()
     for (const bucket of ['0-5', '6-10', '11+']) expect(bucketButton(bucket)).toBeDisabled()
     expect(screen.getByRole('link', { name: 'Log in to predict' })).toHaveAttribute('href', '#/login?next=%2Fpredictions')
     expect(api.mine).not.toHaveBeenCalled()
@@ -85,7 +85,7 @@ describe('PredictionPanel: authenticated users', () => {
     const { rerender } = await renderPanel({ signedIn: true, api })
     await rerender(snapshotWith([9])) // the first ball of over 2 arrives
     expect(screen.getByText(/Locked:/)).toHaveTextContent('Locked: Innings 1, over 2 is being bowled. You picked 0-5.')
-    expect(screen.getByText('Innings 1, over 3')).toBeInTheDocument()
+    expect(screen.getByText('How many runs off over 3?')).toBeInTheDocument()
     expect(bucketButton('0-5')).toHaveAttribute('aria-pressed', 'false')
     expect(bucketButton('0-5')).toBeEnabled()
   })

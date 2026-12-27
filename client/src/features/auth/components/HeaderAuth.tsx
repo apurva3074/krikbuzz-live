@@ -1,56 +1,34 @@
-import { loginHash, signupHash } from '../../../app/navigation'
+import { destinationHash, loginHash, routeDestination, useRoute } from '../../../app/navigation'
 import { useAuth } from '../useAuth'
 
-const linkClass =
-  'rounded-md px-3 py-1.5 text-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400'
-
 /**
- * The header's account area: Login / Sign Up for visitors, the user's name
- * and Logout once authenticated. Logging out only forgets the token; the
- * live match keeps running.
+ * The header's account button: a profile icon that opens the profile page
+ * once signed in, and the login page (which links to sign-up) before that.
+ * Logging out lives in the site menu.
  */
 export function HeaderAuth() {
-  const { state, logout, retry } = useAuth()
-
-  if (state.status === 'authenticated') {
-    return (
-      <div className="flex items-center gap-3">
-        <span className="max-w-[12rem] truncate text-sm text-slate-300" title={state.user.name}>
-          Signed in as <span className="font-medium text-slate-100">{state.user.name}</span>
-        </span>
-        <button type="button" onClick={logout} className={`${linkClass} border border-slate-700 text-slate-200 hover:bg-slate-800`}>
-          Logout
-        </button>
-      </div>
-    )
-  }
-
-  if (state.status === 'unknown') {
-    if (state.restoreError === null) {
-      return (
-        <span role="status" className="text-sm text-slate-400">
-          Checking sign-in…
-        </span>
-      )
-    }
-    return (
-      <div role="status" className="flex items-center gap-2 text-sm text-amber-300">
-        <span>Couldn&apos;t verify your sign-in.</span>
-        <button type="button" onClick={retry} className={`${linkClass} border border-amber-800 text-amber-200 hover:bg-amber-950`}>
-          Retry
-        </button>
-      </div>
-    )
-  }
+  const { state } = useAuth()
+  // Return to the page the visitor is on after logging in.
+  const next = routeDestination(useRoute())
+  const authenticated = state.status === 'authenticated'
 
   return (
-    <nav aria-label="Account" className="flex items-center gap-2">
-      <a href={loginHash()} className={`${linkClass} text-slate-200 hover:bg-slate-800`}>
-        Login
-      </a>
-      <a href={signupHash()} className={`${linkClass} bg-emerald-500 text-slate-950 hover:bg-emerald-400`}>
-        Sign Up
-      </a>
-    </nav>
+    <a
+      href={authenticated ? destinationHash('/profile') : loginHash(next)}
+      aria-label={authenticated ? 'Your profile' : 'Log in or sign up'}
+      title={authenticated ? state.user.name : 'Log in or sign up'}
+      className="flex size-10 items-center justify-center rounded-full border border-white/15 text-white transition-colors hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+    >
+      <ProfileIcon />
+    </a>
+  )
+}
+
+function ProfileIcon() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 24 24" className="size-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="8" r="4" />
+      <path d="M4 21c0-4 3.6-7 8-7s8 3 8 7" />
+    </svg>
   )
 }

@@ -175,6 +175,55 @@ export const envSchema = z.object({
       .max(15, { error: "must be between 10 and 15" })
       .default(12),
   ),
+
+  // AI features (src/modules/ai, docs/ai.md): ball commentary, chat
+  // moderation and Ask the Match. The provider is Anthropic (Claude), Groq
+  // or Google Gemini.
+  // AI_PROVIDER: "anthropic" (needs ANTHROPIC_API_KEY), "groq" (needs
+  // GROQ_API_KEY), "gemini" (needs GEMINI_API_KEY), "fake" (canned offline
+  // answers, for local development) or "off". When unset it is the first of
+  // anthropic, groq, gemini whose key is set, otherwise "off". With "off",
+  // no commentary is written, chat is not moderated and /ask answers 503.
+  AI_PROVIDER: optional(
+    z
+      .enum(["anthropic", "groq", "gemini", "fake", "off"], { error: 'must be one of "anthropic", "groq", "gemini", "fake", "off"' })
+      .optional(),
+  ),
+  // Never logged or echoed in errors.
+  ANTHROPIC_API_KEY: optional(z.string().min(1).optional()),
+  // Claude model id for every AI feature (anthropic provider).
+  AI_MODEL: optional(z.string().regex(/^[a-z0-9][a-z0-9.-]{1,99}$/, { error: "must be a model id such as claude-opus-5-6" }).default("claude-opus-5-6")),
+  // Never logged or echoed in errors.
+  GROQ_API_KEY: optional(z.string().min(1).optional()),
+  // Groq model id for every AI feature (groq provider). It must support
+  // strict structured outputs (json_schema), e.g. openai/gpt-oss-20b.
+  GROQ_MODEL: optional(
+    z
+      .string()
+      .regex(/^[A-Za-z0-9][A-Za-z0-9._/-]{1,99}$/, { error: "must be a model id such as openai/gpt-oss-20b" })
+      .default("openai/gpt-oss-20b"),
+  ),
+  // Never logged or echoed in errors.
+  GEMINI_API_KEY: optional(z.string().min(1).optional()),
+  // Gemini model id for every AI feature (gemini provider), e.g.
+  // gemini-3.5-flash-lite or gemini-3.8-flash.
+  GEMINI_MODEL: optional(
+    z
+      .string()
+      .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{1,99}$/, { error: "must be a model id such as gemini-3.5-flash-lite" })
+      .default("gemini-3.5-flash-lite"),
+  ),
+  // Per-attempt request timeout and SDK retries (on connection errors,
+  // 408/409/429 and 5xx). A single AI call can take up to
+  // AI_TIMEOUT_MS * (AI_MAX_RETRIES + 1); chat moderation has its own
+  // shorter overall deadline (AI_MODERATION_DEADLINE_MS).
+  AI_TIMEOUT_MS: integerSetting(1_000, 120_000, 20_000),
+  AI_MAX_RETRIES: integerSetting(0, 5, 2),
+  AI_MODERATION_DEADLINE_MS: integerSetting(1_000, 60_000, 10_000),
+  // Which balls get AI commentary: "key" (boundaries, wickets and the last
+  // ball of each over: about 2-3 AI calls per over, within free-tier rate
+  // limits) or "all" (one AI call per ball).
+  COMMENTARY_BALLS: optional(z.enum(["key", "all"], { error: 'must be one of "key", "all"' }).default("key")),
 }).superRefine((env, ctx) => {
   // Relations are only meaningful once every value is valid on its own.
   if (ctx.issues.length > 0) return;
@@ -189,6 +238,15 @@ export const envSchema = z.object({
   atMost("WS_MAX_CONNECTIONS_PER_IP", "WS_MAX_CONNECTIONS");
   atMost("WS_MAX_UNAUTHENTICATED_PER_IP", "WS_MAX_CONNECTIONS_PER_IP");
   atMost("WS_MAX_UNAUTHENTICATED_PER_IP", "WS_MAX_UNAUTHENTICATED");
+  if (env.AI_PROVIDER === "anthropic" && env.ANTHROPIC_API_KEY === undefined) {
+    ctx.addIssue({ code: "custom", path: ["ANTHROPIC_API_KEY"], message: 'is required when AI_PROVIDER is "anthropic"' });
+  }
+  if (env.AI_PROVIDER === "groq" && env.GROQ_API_KEY === undefined) {
+    ctx.addIssue({ code: "custom", path: ["GROQ_API_KEY"], message: 'is required when AI_PROVIDER is "groq"' });
+  }
+  if (env.AI_PROVIDER === "gemini" && env.GEMINI_API_KEY === undefined) {
+    ctx.addIssue({ code: "custom", path: ["GEMINI_API_KEY"], message: 'is required when AI_PROVIDER is "gemini"' });
+  }
   // Production never accepts arbitrary browser origins.
   if (env.NODE_ENV === "production" && env.WS_ALLOWED_ORIGINS === undefined) {
     ctx.addIssue({ code: "custom", path: ["WS_ALLOWED_ORIGINS"], message: "is required in production" });

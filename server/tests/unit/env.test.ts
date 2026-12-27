@@ -45,6 +45,13 @@ describe("parseEnv", () => {
       DATABASE_POOL_SIZE: 10,
       DATABASE_POOL_TIMEOUT_SECONDS: 10,
       SIMULATOR_DATABASE_POOL_SIZE: 3,
+      AI_MODEL: "claude-opus-5-6",
+      GROQ_MODEL: "openai/gpt-oss-20b",
+      GEMINI_MODEL: "gemini-3.5-flash-lite",
+      AI_TIMEOUT_MS: 20_000,
+      AI_MAX_RETRIES: 2,
+      AI_MODERATION_DEADLINE_MS: 10_000,
+      COMMENTARY_BALLS: "key",
     });
   });
 

@@ -13,11 +13,21 @@ export interface StatusBadgeProps {
   tone: StatusTone
   children: ReactNode
   title?: string
+  /** Just the dot: the text is kept for screen readers and shown as a tooltip. */
+  compact?: boolean
 }
 
 /** A small pill with a coloured dot. The text, not the colour, carries the meaning. */
-export function StatusBadge({ tone, children, title }: StatusBadgeProps) {
+export function StatusBadge({ tone, children, title, compact = false }: StatusBadgeProps) {
   const classes = TONE_CLASSES[tone]
+  if (compact) {
+    return (
+      <span title={title ?? (typeof children === 'string' ? children : undefined)} className="inline-flex size-6 items-center justify-center">
+        <span aria-hidden="true" className={`size-2 rounded-full ${classes.dot}`} />
+        <span className="sr-only">{children}</span>
+      </span>
+    )
+  }
   return (
     <span
       title={title}

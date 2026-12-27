@@ -12,7 +12,7 @@
  * returns the same object until something changes.
  */
 import type { Match } from '../../../api/types/match'
-import type { ChatEvent, LeaderboardMessage } from '../live/protocol'
+import type { ChatEvent, CommentaryEvent, LeaderboardMessage } from '../live/protocol'
 import type { LiveMatchSessionState } from '../live/session'
 
 /** The parts of LiveMatchSession the store uses. */
@@ -27,10 +27,13 @@ export interface LiveSessionLike {
   subscribeLeaderboard?(listener: (message: LeaderboardMessage) => void): () => void
   /** `chat` messages of this session (optional: test doubles may omit it). */
   subscribeChat?(listener: (event: ChatEvent) => void): () => void
+  /** `commentary` messages of this session (optional: test doubles may omit it). */
+  subscribeCommentary?(listener: (event: CommentaryEvent) => void): () => void
 }
 
 export type LeaderboardListener = (message: LeaderboardMessage) => void
 export type ChatListener = (event: ChatEvent) => void
+export type CommentaryListener = (event: CommentaryEvent) => void
 
 export type LiveSessionFactory = (match: Match) => LiveSessionLike
 
@@ -45,6 +48,7 @@ interface OpenSession {
   unsubscribe: () => void
   unsubscribeLeaderboard: () => void
   unsubscribeChat: () => void
+  unsubscribeCommentary: () => void
   snapshot: LiveSessionSnapshot
 }
 
@@ -53,6 +57,7 @@ export class LiveSessionStore {
   private readonly listeners = new Set<() => void>()
   private readonly leaderboardListeners = new Set<LeaderboardListener>()
   private readonly chatListeners = new Set<ChatListener>()
+  private readonly commentaryListeners = new Set<CommentaryListener>()
   private current: OpenSession | null = null
 
   constructor(factory: LiveSessionFactory) {
@@ -86,6 +91,14 @@ export class LiveSessionStore {
     }
   }
 
+  /** Commentary lines of whichever session is open (bound, stable identity), with its match id only. */
+  readonly subscribeCommentary = (listener: CommentaryListener): (() => void) => {
+    this.commentaryListeners.add(listener)
+    return () => {
+      this.commentaryListeners.delete(listener)
+    }
+  }
+
   /** For useSyncExternalStore (bound, stable identity): the open session's snapshot, or null. */
   readonly getSnapshot = (): LiveSessionSnapshot | null => this.current?.snapshot ?? null
 
@@ -98,6 +111,7 @@ export class LiveSessionStore {
       unsubscribe: () => {},
       unsubscribeLeaderboard: () => {},
       unsubscribeChat: () => {},
+      unsubscribeCommentary: () => {},
       snapshot: { matchId: session.matchId, state: session.getState() },
     }
     entry.unsubscribe = session.subscribe(() => {
@@ -117,6 +131,11 @@ export class LiveSessionStore {
       session.subscribeChat?.((event) => {
         if (this.current !== entry || event.matchId !== session.matchId) return
         for (const listener of [...this.chatListeners]) listener(event)
+      }) ?? (() => {})
+    entry.unsubscribeCommentary =
+      session.subscribeCommentary?.((event) => {
+        if (this.current !== entry || event.matchId !== session.matchId) return
+        for (const listener of [...this.commentaryListeners]) listener(event)
       }) ?? (() => {})
     this.current = entry
     session.start()
@@ -140,6 +159,7 @@ export class LiveSessionStore {
     entry.unsubscribe()
     entry.unsubscribeLeaderboard()
     entry.unsubscribeChat()
+    entry.unsubscribeCommentary()
     entry.session.dispose()
     return true
   }

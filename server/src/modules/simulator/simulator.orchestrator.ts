@@ -35,7 +35,7 @@ import { fullJitter, type RetryRandom } from "../../lib/jitter.js";
 import { applyDelivery } from "../scoring/scoring.engine.js";
 import { ScoringError } from "../scoring/scoring.errors.js";
 import type { Delivery, InningsState } from "../scoring/scoring.types.js";
-import { createDemoRoster, DEMO_INNINGS_CONFIG, DEMO_MATCH_ID, DEMO_MATCH_NAME, DEMO_TEAM_IDS } from "./simulator.config.js";
+import { createDemoRoster, DEMO_INNINGS_CONFIG, DEMO_MATCH_ID, DEMO_MATCH_NAME, DEMO_MATCH_VENUE, DEMO_TEAM_IDS } from "./simulator.config.js";
 import { DeliveryGeneratorError, SimulatorRepositoryError, SimulatorStateError } from "./simulator.errors.js";
 import { generateDelivery } from "./simulator.generator.js";
 import { nextInningsState } from "./simulator.innings.js";
@@ -71,6 +71,8 @@ export interface OrchestratorOptions {
   random: RandomFn;
   matchId?: string;
   matchName?: string;
+  /** Venue given to a newly created match (never changes an existing one). Default: DEMO_MATCH_VENUE. */
+  matchVenue?: string;
   /**
    * The match's teams: given to a newly created match, and assigned to an
    * existing one that has none (never overwriting an assignment). Defaults
@@ -83,6 +85,13 @@ export interface OrchestratorOptions {
   now?: () => number;
   /** Full jitter for retry delays (e.g. Math.random); without it delays are exactly the backoff cap. Never the delivery `random`. */
   retryRandom?: RetryRandom;
+  /**
+   * Called with each delivery after its transaction committed (so its score
+   * update has already been notified), e.g. to queue AI commentary. Must
+   * return at once: it is called synchronously and never awaited, and a
+   * throw is logged and ignored, so it can never delay or fail a tick.
+   */
+  onDeliveryPersisted?: (delivery: Delivery) => void;
 }
 
 /** Most manual deliveries queued at once; more are refused with BUSY. */
@@ -196,6 +205,7 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
   const repository = options.repository;
   const matchId = options.matchId ?? DEMO_MATCH_ID;
   const matchName = options.matchName ?? DEMO_MATCH_NAME;
+  const matchVenue = options.matchVenue ?? DEMO_MATCH_VENUE;
   const teams: MatchTeams | null =
     options.teams !== undefined ? options.teams : matchId === DEMO_MATCH_ID ? { ...DEMO_TEAM_IDS } : null;
   const timing: OrchestratorTiming = { ...DEFAULT_ORCHESTRATOR_TIMING, ...options.timing };
@@ -297,7 +307,7 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
       log(`match "${matchId}" has no state and no balls: creating it`);
       if (signal.aborted) return cancelled("before creating the match");
       try {
-        const opening = await repository.createMatchWithState({ matchId, name: matchName, ...(teams === null ? {} : { teams }) });
+        const opening = await repository.createMatchWithState({ matchId, name: matchName, venue: matchVenue, ...(teams === null ? {} : { teams }) });
         log(`created match "${matchId}" at ${position(opening)}`);
         if (signal.aborted) return cancelled("after creating the match");
         return opening;
@@ -332,6 +342,16 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
     return result.state;
   }
 
+  /** Hands a committed delivery to onDeliveryPersisted; never throws, never waits. */
+  function afterPersist(delivery: Delivery): void {
+    if (options.onDeliveryPersisted === undefined) return;
+    try {
+      options.onDeliveryPersisted(delivery);
+    } catch (error) {
+      log(`onDeliveryPersisted failed for seq ${delivery.seq} (${describe(error)}); ignored`);
+    }
+  }
+
   /**
    * One delivery: generate, score, transition, persist. Returns the state to
    * continue from and the persisted delivery; the input state and no
@@ -347,6 +367,7 @@ export function createSimulatorOrchestrator(options: OrchestratorOptions): Simul
     if (signal.aborted) return { state: current, delivery: null };
 
     await repository.persistDelivery({ matchId, expectedLastSeq: current.lastSeq, delivery, nextState: next });
+    afterPersist(delivery);
 
     if (applied.isCompleted) {
       log(

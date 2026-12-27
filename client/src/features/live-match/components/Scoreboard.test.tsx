@@ -23,7 +23,7 @@ describe('Scoreboard', () => {
 
   it('shows the total overs once the limits are known', () => {
     render(<Scoreboard score={{ innings: 1, runs: 12, wickets: 0, legalBalls: 6, runRate: 12 }} battingTeam={comets} target={null} limits={limits} />)
-    expect(screen.getByText(/of 20/)).toHaveTextContent('(1.0 of 20 overs)')
+    expect(screen.getByText('Overs').nextElementSibling).toHaveTextContent('1.0 of 20')
   })
 
   it('shows no invented score when there is none', () => {

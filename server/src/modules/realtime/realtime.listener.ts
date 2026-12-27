@@ -28,6 +28,7 @@ import { fullJitter, type RetryRandom } from "../../lib/jitter.js";
 import pg from "pg";
 import { z } from "zod";
 import { CHAT_NOTIFICATION_CHANNEL, type ChatMessageView } from "../chat/chat.repository.js";
+import { COMMENTARY_NOTIFICATION_CHANNEL, type CommentaryView } from "../commentary/commentary.repository.js";
 import { resolveDirectDatabaseUrl } from "../simulator/simulator.leadership.js";
 import { chatMessageViewSchema } from "./realtime.messages.js";
 import { INT4_MAX } from "../simulator/simulator.innings.js";
@@ -38,6 +39,12 @@ import {
 } from "../simulator/simulator.repository.js";
 
 export type BallNotification = BallNotificationPayload;
+
+const commentaryNotificationSchema = z.strictObject({
+  matchId: z.string().min(1),
+  ballSeq: z.int().min(1).max(INT4_MAX),
+  text: z.string().min(1).max(1_000),
+});
 
 /** The repository's payload contract: exactly {matchId, seq}, nothing else. */
 export const ballNotificationSchema = z.strictObject({
@@ -59,6 +66,19 @@ export function parseBallNotification(payload: string | undefined): ParsedNotifi
   const result = ballNotificationSchema.safeParse(json);
   if (!result.success) return { ok: false, reason: "payload does not match {matchId, seq}" };
   return { ok: true, notification: result.data };
+}
+
+/** Parses a `krikbuzz_commentary` payload ({matchId, ballSeq, text}); never throws. */
+export function parseCommentaryNotification(payload: string | undefined): { ok: true; line: CommentaryView } | { ok: false; reason: string } {
+  if (payload === undefined || payload === "") return { ok: false, reason: "empty payload" };
+  let json: unknown;
+  try {
+    json = JSON.parse(payload);
+  } catch {
+    return { ok: false, reason: "payload is not JSON" };
+  }
+  const result = commentaryNotificationSchema.safeParse(json);
+  return result.success ? { ok: true, line: result.data } : { ok: false, reason: "payload is not a commentary line" };
 }
 
 /** Parses a `krikbuzz_chat` payload (a ChatMessageView); never throws. */
@@ -121,6 +141,12 @@ export interface ListenerOptions {
    * start work, like onLeaderboardNotification.
    */
   onChatNotification?: (message: ChatMessageView) => void;
+  /**
+   * A stored AI commentary line (the notification carries it). Optional:
+   * without it the commentary channel is not listened to. Must only start
+   * work, like onLeaderboardNotification.
+   */
+  onCommentaryNotification?: (line: CommentaryView) => void;
   /** LISTEN is (re-)registered; on a reconnect, reconcile every active match. */
   onConnected?: (event: ConnectedEvent) => void | Promise<void>;
   log?: (message: string) => void;
@@ -263,9 +289,20 @@ export function startBallNotificationListener(options: ListenerOptions): BallNot
     BALL_NOTIFICATION_CHANNEL,
     ...(options.onLeaderboardNotification ? [LEADERBOARD_NOTIFICATION_CHANNEL] : []),
     ...(options.onChatNotification ? [CHAT_NOTIFICATION_CHANNEL] : []),
+    ...(options.onCommentaryNotification ? [COMMENTARY_NOTIFICATION_CHANNEL] : []),
   ];
 
   function onNotification(message: pg.Notification): void {
+    if (message.channel === COMMENTARY_NOTIFICATION_CHANNEL && options.onCommentaryNotification !== undefined) {
+      const parsed = parseCommentaryNotification(message.payload);
+      if (!parsed.ok) {
+        log(`ignored malformed commentary notification: ${parsed.reason} (${Buffer.byteLength(message.payload ?? "")} bytes)`);
+        return;
+      }
+      const onCommentary = options.onCommentaryNotification;
+      enqueue("onCommentaryNotification", () => onCommentary(parsed.line));
+      return;
+    }
     if (message.channel === CHAT_NOTIFICATION_CHANNEL && options.onChatNotification !== undefined) {
       const parsed = parseChatNotification(message.payload);
       if (!parsed.ok) {

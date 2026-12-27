@@ -7,8 +7,9 @@
  * anonymous and the client sends nothing. The server sends JSON text
  * messages: `ready`, `ball` and `resumed`, and, once the connection is
  * announced, `leaderboard` (the prediction leaderboard after a settlement)
- * and `chat` (one committed chat message with its own per-match `seq`).
- * Neither is a delivery: they never move the ball cursor. There are no
+ * `chat` (one committed chat message with its own per-match `seq`) and
+ * `commentary` (one AI commentary line for ball `ballSeq`, sent after it).
+ * None of these is a delivery: they never move the ball cursor. There are no
  * application-level heartbeat or error messages (the server's pings are
  * WebSocket control frames, answered by the browser) and errors arrive as
  * close codes.
@@ -95,7 +96,18 @@ export interface ChatEvent {
   message: ChatMessageView
 }
 
-export type ServerMessage = ReadyMessage | ResumedMessage | BallEvent | LeaderboardMessage | ChatEvent
+/**
+ * One AI commentary line for ball `ballSeq`, sent once it is written (after
+ * the ball). Never replayed; missed lines come with GET /api/matches/:id/balls.
+ */
+export interface CommentaryEvent {
+  type: 'commentary'
+  matchId: string
+  ballSeq: number
+  text: string
+}
+
+export type ServerMessage = ReadyMessage | ResumedMessage | BallEvent | LeaderboardMessage | ChatEvent | CommentaryEvent
 
 /**
  * - binary-frame / malformed-json: the content is unknown (it may have been a ball).
@@ -236,6 +248,16 @@ export function parseChatEvent(value: unknown, path = 'chat'): ChatEvent {
   return event
 }
 
+export function parseCommentaryEvent(value: unknown, path = 'commentary'): CommentaryEvent {
+  const record = readRecord(value, path)
+  return {
+    type: readOneOf(field(record, 'type', path), `${path}.type`, ['commentary'] as const),
+    matchId: readId(field(record, 'matchId', path), `${path}.matchId`),
+    ballSeq: readInt(field(record, 'ballSeq', path), `${path}.ballSeq`, 1),
+    text: readString(field(record, 'text', path), `${path}.text`, { nonEmpty: true }),
+  }
+}
+
 /** Decodes and validates one WebSocket message's data. Never throws. */
 export function parseServerMessage(data: unknown): ParsedServerMessage {
   if (typeof data !== 'string') {
@@ -254,6 +276,7 @@ export function parseServerMessage(data: unknown): ParsedServerMessage {
     if (type === 'resumed') return { ok: true, message: parseResumedMessage(decoded) }
     if (type === 'leaderboard') return { ok: true, message: parseLeaderboardMessage(decoded) }
     if (type === 'chat') return { ok: true, message: parseChatEvent(decoded) }
+    if (type === 'commentary') return { ok: true, message: parseCommentaryEvent(decoded) }
   } catch (error) {
     const invalid: ProtocolError = { kind: 'invalid-message', message: error instanceof Error ? error.message : String(error), messageType: type as string }
     const seq = (decoded as { seq?: unknown }).seq

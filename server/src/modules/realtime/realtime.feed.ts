@@ -69,7 +69,8 @@ import type { SimulatorRepository } from "../simulator/simulator.repository.js";
 import { NO_PLAYER_DIRECTORY, type PlayerDirectory } from "../teams/players.directory.js";
 import type { BallNotification, ConnectedEvent } from "./realtime.listener.js";
 import type { ChatMessageView } from "../chat/chat.repository.js";
-import { type PlayerNames, toBallEvent, toChatEvent, toLeaderboardMessage, toReadyMessage, toResumedMessage } from "./realtime.messages.js";
+import type { CommentaryView } from "../commentary/commentary.repository.js";
+import { type PlayerNames, toBallEvent, toChatEvent, toCommentaryEvent, toLeaderboardMessage, toReadyMessage, toResumedMessage } from "./realtime.messages.js";
 
 export type FeedStore = Pick<SimulatorRepository, "loadDeliveriesAfter" | "loadMatchSnapshot">;
 
@@ -196,6 +197,13 @@ export interface FeedManager {
    * `message.seq` and recover it over REST.
    */
   onChatNotification(message: ChatMessageView): void;
+  /**
+   * Listener callback: a stored AI commentary line. Like chat: serialized
+   * once, offered to the match feed's LIVE subscribers without a database
+   * read, never moving the ball cursor. Missed lines are recovered from the
+   * ball history (GET /api/matches/:id/balls).
+   */
+  onCommentaryNotification(line: CommentaryView): void;
   /** Listener callback after (re)connecting: every active feed re-reads from PostgreSQL. */
   onListenerConnected(event: ConnectedEvent): void;
   stats(): FeedStats[];
@@ -987,6 +995,20 @@ export function createFeedManager(options: FeedManagerOptions): FeedManager {
         data = JSON.stringify(toChatEvent(message));
       } catch (error) {
         logError(`chat message ${message.matchId}#${message.seq} could not be serialized (${describe(error)}); not sent`);
+        return;
+      }
+      feed.broadcastSide(data);
+    },
+
+    onCommentaryNotification(line) {
+      if (stopped) return;
+      const feed = feeds.get(line.matchId);
+      if (feed === undefined) return;
+      let data: string;
+      try {
+        data = JSON.stringify(toCommentaryEvent(line));
+      } catch (error) {
+        logError(`commentary for ${line.matchId}#${line.ballSeq} could not be serialized (${describe(error)}); not sent`);
         return;
       }
       feed.broadcastSide(data);

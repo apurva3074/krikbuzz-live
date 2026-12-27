@@ -87,7 +87,7 @@ afterAll(async () => {
 });
 
 describe("migration 20261226090000_add_teams_and_players", () => {
-  it("directly follows the Module 04 one, and precedes the Module 06 and 07 ones", () => {
+  it("directly follows the Module 04 one, and precedes the later ones", () => {
     const teams = MIGRATIONS.indexOf(TEAMS_MIGRATION);
     expect(teams).toBeGreaterThan(0);
     expect(MIGRATIONS[teams - 1]).toBe("20261225082602_add_match_state_and_lossless_ball");
@@ -95,6 +95,7 @@ describe("migration 20261226090000_add_teams_and_players", () => {
       "20261227090000_add_prediction_settlement",
       "20261228090000_add_chat_message_seq",
       "20261229090000_add_chat_send_function",
+      "20261230090000_add_match_details_and_results",
     ]);
   });
 
@@ -148,7 +149,8 @@ describe("migration 20261226090000_add_teams_and_players", () => {
     const other = simulateMatch({ matchId: "other-match", seed: 32, deliveries: 10 });
     const { client, drop } = await scratchSchema();
     try {
-      for (const name of MIGRATIONS.filter((m) => m !== TEAMS_MIGRATION)) await client.query(migrationSql(name));
+      // A Module 04 database: only the migrations before this one (later ones may depend on it).
+      for (const name of MIGRATIONS.slice(0, MIGRATIONS.indexOf(TEAMS_MIGRATION))) await client.query(migrationSql(name));
       await insertModule04Match(client, match, 150);
       await insertModule04Match(client, other, 5);
       const snapshot = async () => ({

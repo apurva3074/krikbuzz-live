@@ -194,6 +194,10 @@ export function summaryPayloadAfter(ball: BallEvent, overrides: Record<string, u
     id: ball.matchId,
     name: 'Krikbuzz Live Demo Match',
     status: 'LIVE',
+    venue: 'Krikbuzz Oval',
+    format: 'T20',
+    startsAt: null,
+    latestResult: null,
     teams: [
       { id: 'team1', name: 'Coastal Comets', shortName: 'COM', batting: team1Bats },
       { id: 'team2', name: 'Highland Hawks', shortName: 'HAW', batting: !team1Bats },

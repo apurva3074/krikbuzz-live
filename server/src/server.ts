@@ -12,6 +12,10 @@ import { createSimulatorOrchestrator } from "./modules/simulator/simulator.orche
 import { createSimulatorRepository } from "./modules/simulator/simulator.repository.js";
 import { createPlayerDirectory } from "./modules/teams/players.directory.js";
 import { startServer } from "./startServer.js";
+import { createAiClientFromEnv, describeAiProvider } from "./modules/ai/ai.factory.js";
+import { createCommentaryQueue } from "./modules/commentary/commentary.queue.js";
+import { shouldComment } from "./modules/commentary/commentary.selection.js";
+import { createCommentaryRepository } from "./modules/commentary/commentary.repository.js";
 
 /** Error class and code only (e.g. "Error (EADDRINUSE)"); never messages or values. */
 function describeStartupError(error: unknown): string {
@@ -32,12 +36,27 @@ try {
   // Predictions and leaderboards on the main pool: submissions lock the same
   // MatchState row as the simulator's ball transactions (on its own pool).
   const predictions = createPredictionRepository(prisma);
+  // One AI client for commentary, chat moderation and Ask the Match (null = AI off).
+  const ai = createAiClientFromEnv(env);
+  console.log(`[ai] ${describeAiProvider(env)}`);
+  // Commentary lines are written on the main pool, after each ball's own
+  // transaction committed: never on the simulator's pool, never in its path.
+  const commentary = createCommentaryRepository(prisma);
+  const commentaryQueue = ai === null ? null : createCommentaryQueue({ ai, store: commentary, players });
   // The demo match runs only while this process holds simulator leadership.
   // POST /api/matches/:id/simulate hands it manual deliveries (503 unless it is running here).
   const orchestrator = createSimulatorOrchestrator({
     repository: simulatorRepository,
     random: Math.random,
     retryRandom: Math.random,
+    // Queues AI commentary for committed balls (all, or only key ones: COMMENTARY_BALLS);
+    // returns at once and can never delay or fail a tick.
+    onDeliveryPersisted:
+      commentaryQueue === null
+        ? undefined
+        : (delivery) => {
+            if (shouldComment(env.COMMENTARY_BALLS, delivery)) commentaryQueue.enqueue(delivery);
+          },
   });
 
   // Initialises the login dummy hash BEFORE the server accepts requests.
@@ -49,9 +68,11 @@ try {
           store: realtimeRepository,
           commands: orchestrator,
           players,
+          commentary,
           maxConcurrentHistoryReads: env.HTTP_MAX_CONCURRENT_BALL_HISTORY_READS,
         },
         predictions,
+        ai,
       }),
     port: env.PORT,
   });
@@ -91,6 +112,8 @@ try {
     onLeaderboardNotification: (notification) => feeds.onLeaderboardNotification(notification),
     // Chat notifications carry the committed message: broadcast without a database read.
     onChatNotification: (message) => feeds.onChatNotification(message),
+    // Commentary notifications carry the line: broadcast without a database read.
+    onCommentaryNotification: (line) => feeds.onCommentaryNotification(line),
     onConnected: (event) => {
       if (event.reconnect) console.log("[realtime-listener] reconnected: catching up active feeds");
       feeds.onListenerConnected(event);
@@ -139,7 +162,7 @@ try {
       .catch(() => {})
       .then(() => listener?.stop())
       .then(() => feeds.stop());
-    void Promise.allSettled([stopRealtime, leadership?.stop()])
+    void Promise.allSettled([stopRealtime, leadership?.stop(), commentaryQueue?.stop()])
       .finally(() => {
         server.close(() => {
           void disconnectDatabases().finally(() => process.exit(0));

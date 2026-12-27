@@ -17,6 +17,8 @@ import { matchPayload, unscoredMatchPayload } from './matches'
 export const DEMO_MATCH: Match = parseMatch(matchPayload(), 'demo')
 export const UPCOMING_MATCH: Match = parseMatch(unscoredMatchPayload(), 'upcoming')
 export const COMPLETED_MATCH: Match = parseMatch(matchPayload({ id: 'final', name: 'Cup Final', status: 'COMPLETED' }), 'final')
+/** A second live match (same id and name as COMPLETED_MATCH), for switching between followed matches. */
+export const SECOND_LIVE_MATCH: Match = parseMatch(matchPayload({ id: 'final', name: 'Cup Final', status: 'LIVE' }), 'final')
 
 export function sessionState(patch: Partial<LiveMatchSessionState> = {}): LiveMatchSessionState {
   return {

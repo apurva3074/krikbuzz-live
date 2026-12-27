@@ -67,7 +67,7 @@ export interface MatchTeams {
 export interface SimulatorDatabase {
   match: {
     create(args: {
-      data: { id: string; name: string; team1Id?: string; team2Id?: string; state: { create: MatchStateUpdateData } };
+      data: { id: string; name: string; venue?: string; team1Id?: string; team2Id?: string; state: { create: MatchStateUpdateData } };
     }): Promise<unknown>;
     updateMany(
       args:
@@ -296,11 +296,19 @@ export function createSimulatorRepository(db: SimulatorDatabase) {
    * nested create, so either both rows exist or neither does. Returns the
    * opening state. A team id without a Team row is TEAMS_NOT_FOUND.
    */
-  async function createMatchWithState(params: { matchId: string; name: string; teams?: MatchTeams }): Promise<InningsState> {
+  async function createMatchWithState(params: { matchId: string; name: string; venue?: string; teams?: MatchTeams }): Promise<InningsState> {
     const opening = openingInningsState({ matchId: params.matchId, loopNo: 1, innings: 1, lastSeq: 0, target: null });
     const stateData = toMatchStateUpdateData(opening, DEMO_INNINGS_CONFIG);
     try {
-      await db.match.create({ data: { id: params.matchId, name: params.name, ...params.teams, state: { create: stateData } } });
+      await db.match.create({
+        data: {
+          id: params.matchId,
+          name: params.name,
+          ...(params.venue === undefined ? {} : { venue: params.venue }),
+          ...params.teams,
+          state: { create: stateData },
+        },
+      });
     } catch (error) {
       if (isKnownPrismaError(error, "P2002")) {
         throw new SimulatorRepositoryError("MATCH_ALREADY_EXISTS", `Match ${params.matchId} already exists`, { cause: error });

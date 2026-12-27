@@ -14,7 +14,7 @@ describe('BattingCard', () => {
     render(<BattingCard crease={{ strikerId: 'team1-p03', nonStrikerId: 'team1-p04', bowlerId: 'team2-p10' }} names={names} />)
     const striker = screen.getByRole('listitem', { name: 'Striker' })
     expect(striker).toHaveTextContent('Comets Player 3')
-    expect(striker).toHaveTextContent('On strike')
+    expect(striker).toHaveTextContent('on strike')
     expect(screen.getByRole('listitem', { name: 'Non-striker' })).toHaveTextContent('Comets Player 4')
   })
 

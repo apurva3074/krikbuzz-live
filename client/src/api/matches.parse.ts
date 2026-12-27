@@ -9,7 +9,7 @@
  * change does not break the client.
  */
 import { EXTRA_TYPES, WICKET_TYPES, type BallEvent, type ExtraType } from './types/ball'
-import { MATCH_STATUSES, type Match, type MatchScore, type NoMatchScore, type Team } from './types/match'
+import { MATCH_FORMATS, MATCH_STATUSES, RESULT_TYPES, type InningsTotal, type Match, type MatchResult, type MatchScore, type NoMatchScore, type Team } from './types/match'
 import {
   field,
   invalid,
@@ -68,11 +68,43 @@ function parseScore(record: Record<string, unknown>, path: string): MatchScore |
   }
 }
 
+/** `latestResult`: winner and margin are null exactly for a TIE, and the winner is one of the match's sides. */
+export function parseMatchResult(value: unknown, path: string, teams: readonly Team[]): MatchResult {
+  const record = readRecord(value, path)
+  const loopNo = readInt(field(record, 'loopNo', path), `${path}.loopNo`, 1)
+  const summary = readString(field(record, 'summary', path), `${path}.summary`, { nonEmpty: true })
+  const resultType = readOneOf(field(record, 'resultType', path), `${path}.resultType`, RESULT_TYPES)
+  const winnerTeamId = readNullable(field(record, 'winnerTeamId', path), `${path}.winnerTeamId`, readId)
+  const margin = readNullable(field(record, 'margin', path), `${path}.margin`, (v, p) => readInt(v, p, 1))
+  const totals = record.team1 === undefined && record.team2 === undefined ? null : { team1: parseTotal(record.team1, `${path}.team1`), team2: parseTotal(record.team2, `${path}.team2`) }
+  if (resultType === 'TIE') {
+    if (winnerTeamId !== null || margin !== null) invalid(path, 'a TIE must have a null winnerTeamId and margin')
+    return { loopNo, summary, totals, resultType, winnerTeamId: null, margin: null }
+  }
+  if (winnerTeamId === null || margin === null) invalid(path, `${resultType} must have a winnerTeamId and a margin`)
+  if (teams.length > 0 && !teams.some((team) => team.id === winnerTeamId)) {
+    invalid(`${path}.winnerTeamId`, `must be one of the match's teams, got ${JSON.stringify(winnerTeamId)}`)
+  }
+  return { loopNo, summary, totals, resultType, winnerTeamId, margin }
+}
+
+function parseTotal(value: unknown, path: string): InningsTotal {
+  const raw = readRecord(value, path)
+  return { runs: readCount(raw.runs, `${path}.runs`), wickets: readCount(raw.wickets, `${path}.wickets`), legalBalls: readCount(raw.legalBalls, `${path}.legalBalls`) }
+}
+
 export function parseMatch(value: unknown, path: string): Match {
   const record = readRecord(value, path)
   const id = readId(field(record, 'id', path), `${path}.id`)
   const name = readString(field(record, 'name', path), `${path}.name`)
   const status = readOneOf(field(record, 'status', path), `${path}.status`, MATCH_STATUSES)
+  const venue = readNullable(field(record, 'venue', path), `${path}.venue`, (v, p) => readString(v, p))
+  const format = readOneOf(field(record, 'format', path), `${path}.format`, MATCH_FORMATS)
+  const startsAt = readNullable(field(record, 'startsAt', path), `${path}.startsAt`, (v, p) => {
+    const text = readString(v, p, { nonEmpty: true })
+    if (Number.isNaN(Date.parse(text))) invalid(p, `must be an ISO 8601 date, got ${JSON.stringify(text)}`)
+    return text
+  })
 
   const rawTeams = readArray(field(record, 'teams', path), `${path}.teams`)
   if (rawTeams.length > 2) invalid(`${path}.teams`, `must have at most 2 entries, got ${rawTeams.length}`)
@@ -95,7 +127,9 @@ export function parseMatch(value: unknown, path: string): Match {
     )
   }
 
-  return { id, name, status, teams, battingTeamId, ...score }
+  const latestResult = readNullable(field(record, 'latestResult', path), `${path}.latestResult`, (v, p) => parseMatchResult(v, p, teams))
+
+  return { id, name, status, venue, format, startsAt, latestResult, teams, battingTeamId, ...score }
 }
 
 /** `{ "matches": [...] }`. An empty list is valid; a missing or malformed one is not. */

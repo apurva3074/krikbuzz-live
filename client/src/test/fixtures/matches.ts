@@ -10,6 +10,10 @@ export function matchPayload(overrides: Record<string, unknown> = {}): Record<st
     id: 'demo',
     name: 'Krikbuzz Live Demo Match',
     status: 'LIVE',
+    venue: 'Krikbuzz Oval',
+    format: 'T20',
+    startsAt: null,
+    latestResult: null,
     teams: [
       { id: 'team1', name: 'Coastal Comets', shortName: 'COM', batting: true },
       { id: 'team2', name: 'Highland Hawks', shortName: 'HAW', batting: false },

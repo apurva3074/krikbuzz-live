@@ -14,6 +14,13 @@ import { createPredictionRepository, type PredictionRepository } from "./modules
 import { createSimulatorRepository } from "./modules/simulator/simulator.repository.js";
 import { createPlayerDirectory } from "./modules/teams/players.directory.js";
 import { createApiRouter } from "./routes/index.js";
+import type { AiClient } from "./modules/ai/ai.client.js";
+import { createAiClientFromEnv } from "./modules/ai/ai.factory.js";
+import { createAskService } from "./modules/ask/ask.service.js";
+import type { AskRouterDeps } from "./modules/ask/ask.routes.js";
+import { createMatchStatsRepository } from "./modules/ask/match.stats.repository.js";
+import { type ChatModerator, createChatModerator } from "./modules/chat/chat.moderation.js";
+import { createCommentaryRepository } from "./modules/commentary/commentary.repository.js";
 
 export interface AppDeps {
   /**
@@ -30,7 +37,14 @@ export interface AppDeps {
   /** Predictions and leaderboard; defaults to a repository on the shared main-pool client. */
   predictions?: PredictionRepository;
   /** Match chat; defaults to a repository on the shared main-pool client and the default send limits. */
-  chat?: { repository?: ChatRepository; rateLimiter?: ChatRateLimiter; queue?: ChatSendQueue };
+  chat?: { repository?: ChatRepository; rateLimiter?: ChatRateLimiter; queue?: ChatSendQueue; moderator?: ChatModerator };
+  /**
+   * The AI client for chat moderation and Ask the Match; null = AI off.
+   * Defaults to the one the AI_* settings describe (off without a key).
+   */
+  ai?: AiClient | null;
+  /** Ask the Match; defaults to facts from the main pool and a service on `ai`. */
+  ask?: Partial<AskRouterDeps>;
 }
 
 /** A limiter configured from the validated LOGIN_* settings. */
@@ -59,14 +73,26 @@ export function createApp(deps: AppDeps = {}): Express {
     commands: deps.matches?.commands ?? null,
     maxConcurrentHistoryReads: deps.matches?.maxConcurrentHistoryReads,
     players: deps.matches?.players ?? createPlayerDirectory(prisma),
+    commentary: deps.matches?.commentary ?? createCommentaryRepository(prisma),
   };
+  const ai = deps.ai !== undefined ? deps.ai : createAiClientFromEnv(env);
   const auth = {
     loginRateLimiter: deps.loginRateLimiter ?? loginRateLimiterFromEnv(),
     trustedProxyHops: deps.trustedProxyHops ?? env.WS_TRUSTED_PROXY_HOPS,
   };
   const predictions = { predictions: deps.predictions ?? createPredictionRepository(prisma) };
-  const chat = { chat: deps.chat?.repository ?? createChatRepository(prisma), rateLimiter: deps.chat?.rateLimiter, queue: deps.chat?.queue };
-  app.use("/api", createApiRouter({ auth, matches, predictions, chat }));
+  const chat = {
+    chat: deps.chat?.repository ?? createChatRepository(prisma),
+    rateLimiter: deps.chat?.rateLimiter,
+    queue: deps.chat?.queue,
+    moderator: deps.chat?.moderator ?? createChatModerator(ai, { deadlineMs: env.AI_MODERATION_DEADLINE_MS }),
+  };
+  const ask: AskRouterDeps = {
+    facts: deps.ask?.facts ?? createMatchStatsRepository(prisma),
+    service: deps.ask?.service !== undefined ? deps.ask.service : ai === null ? null : createAskService(ai),
+    rateLimiter: deps.ask?.rateLimiter,
+  };
+  app.use("/api", createApiRouter({ auth, matches, predictions, chat, ask }));
 
   app.use(notFound);
   app.use(errorHandler);

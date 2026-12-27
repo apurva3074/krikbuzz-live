@@ -54,7 +54,7 @@ import {
   type ProtocolErrorDisposition,
   type WebSocketFactory,
 } from './connection'
-import type { ChatEvent, LeaderboardMessage, ProtocolError, ReadyMessage, ServerMessage } from './protocol'
+import type { ChatEvent, CommentaryEvent, LeaderboardMessage, ProtocolError, ReadyMessage, ServerMessage } from './protocol'
 
 export type FetchHistory = (matchId: string, options: { since: number; signal: AbortSignal }) => Promise<BallEvent[]>
 
@@ -168,6 +168,7 @@ export class LiveMatchSession {
   private readonly listeners = new Set<() => void>()
   private readonly leaderboardListeners = new Set<(message: LeaderboardMessage) => void>()
   private readonly chatListeners = new Set<(event: ChatEvent) => void>()
+  private readonly commentaryListeners = new Set<(event: CommentaryEvent) => void>()
 
   private state: LiveMatchSessionState
   private started = false
@@ -242,6 +243,12 @@ export class LiveMatchSession {
     return () => this.chatListeners.delete(listener)
   }
 
+  /** Called for every `commentary` message (until dispose); like chat, never match state. */
+  subscribeCommentary(listener: (event: CommentaryEvent) => void): () => void {
+    this.commentaryListeners.add(listener)
+    return () => this.commentaryListeners.delete(listener)
+  }
+
   /**
    * Connects on the next microtask, so a start immediately followed by
    * dispose (React StrictMode's effect re-run) opens no socket at all.
@@ -277,6 +284,7 @@ export class LiveMatchSession {
     this.listeners.clear()
     this.leaderboardListeners.clear()
     this.chatListeners.clear()
+    this.commentaryListeners.clear()
   }
 
   // -------------------------------------------------------------------------
@@ -349,6 +357,9 @@ export class LiveMatchSession {
         return
       case 'chat':
         for (const listener of [...this.chatListeners]) listener(message)
+        return
+      case 'commentary':
+        for (const listener of [...this.commentaryListeners]) listener(message)
         return
       case 'ready':
         this.handleReady(message)

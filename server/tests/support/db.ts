@@ -10,7 +10,7 @@ const devEnv = readEnvFile(new URL("../../.env", import.meta.url));
  * refuses any target that is not the declared test host.
  *
  * CASCADE from "User" and "Match" reaches every other table (MatchState,
- * Ball, Commentary, Prediction, ChatMessage). TRUNCATE is not a row-level
+ * Ball, Commentary, Prediction, ChatMessage, MatchResult). TRUNCATE is not a row-level
  * DELETE, so the append-only "Ball" trigger does not block it.
  */
 export async function resetDatabase(): Promise<void> {

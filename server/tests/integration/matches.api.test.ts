@@ -63,6 +63,9 @@ describe("GET /api/matches (PostgreSQL)", () => {
         id: "list-it",
         name: "Replay IT",
         status: "UPCOMING",
+        venue: null,
+        format: "T20",
+        startsAt: null,
         teams: [], // a match created without teams
         battingTeamId: null,
         innings: state.innings,
@@ -71,6 +74,7 @@ describe("GET /api/matches (PostgreSQL)", () => {
         legalBalls: state.legalBalls,
         runRate: state.legalBalls === 0 ? 0 : Math.round(((state.runs * 6) / state.legalBalls) * 100) / 100,
         lastSeq: 30,
+        latestResult: null,
       },
     ]);
   });
@@ -83,6 +87,9 @@ describe("GET /api/matches (PostgreSQL)", () => {
         id: "bare-it",
         name: "Bare",
         status: "UPCOMING",
+        venue: null,
+        format: "T20",
+        startsAt: null,
         teams: [],
         battingTeamId: null,
         innings: null,
@@ -91,8 +98,54 @@ describe("GET /api/matches (PostgreSQL)", () => {
         legalBalls: null,
         runRate: null,
         lastSeq: null,
+        latestResult: null,
       },
     ]);
+  });
+});
+
+describe("match details and results (PostgreSQL)", () => {
+  const scores = { team1Runs: 150, team1Wickets: 6, team1LegalBalls: 120, team2Runs: 151, team2Wickets: 6, team2LegalBalls: 110 };
+  const win = { resultType: "WON_BY_WICKETS", winnerTeamId: "team2", margin: 4, summary: "Highland Hawks won by 4 wickets", ...scores } as const;
+
+  it("lists venue, format, start and only the latest loop's result", async () => {
+    const startsAt = new Date("2026-12-31T14:00:00.000Z");
+    await prisma.match.create({
+      data: { id: "done-it", name: "Done", status: "COMPLETED", venue: "Harbour Park", format: "ODI", startsAt, team1Id: "team1", team2Id: "team2" },
+    });
+    await prisma.matchResult.create({ data: { matchId: "done-it", loopNo: 1, resultType: "TIE", summary: "Match tied", ...scores } });
+    await prisma.matchResult.create({ data: { matchId: "done-it", loopNo: 2, ...win } });
+
+    const [match] = (await request(createApp()).get("/api/matches")).body.matches;
+    expect(match).toMatchObject({
+      id: "done-it",
+      status: "COMPLETED",
+      venue: "Harbour Park",
+      format: "ODI",
+      startsAt: "2026-12-31T14:00:00.000Z",
+      latestResult: {
+        loopNo: 2,
+        resultType: "WON_BY_WICKETS",
+        winnerTeamId: "team2",
+        margin: 4,
+        summary: "Highland Hawks won by 4 wickets",
+        team1: { runs: 150, wickets: 6, legalBalls: 120 },
+        team2: { runs: 151, wickets: 6, legalBalls: 110 },
+      },
+    });
+  });
+
+  it("rejects inconsistent results and blank venues in the database itself", async () => {
+    await prisma.match.create({ data: { id: "bad-it", name: "Bad", team1Id: "team1", team2Id: "team2" } });
+    const insert = (data: Record<string, unknown>) => prisma.matchResult.create({ data: { matchId: "bad-it", loopNo: 1, ...win, ...data } as never });
+    await expect(insert({ resultType: "TIE" })).rejects.toThrow(); // a tie with a winner and margin
+    await expect(insert({ winnerTeamId: null })).rejects.toThrow(); // a win without a winner
+    await expect(insert({ margin: 0 })).rejects.toThrow(); // a win by nothing
+    await expect(insert({ team1Wickets: 11 })).rejects.toThrow();
+    await expect(insert({ loopNo: 0 })).rejects.toThrow();
+    await expect(insert({ summary: "  " })).rejects.toThrow();
+    await expect(prisma.match.update({ where: { id: "bad-it" }, data: { venue: " " } })).rejects.toThrow();
+    expect(await prisma.matchResult.count()).toBe(0);
   });
 });
 
@@ -104,7 +157,7 @@ describe("GET /api/matches/:id/balls (PostgreSQL)", () => {
     const res = await request(createApp()).get("/api/matches/balls-it/balls");
     expect(res.status).toBe(200);
     expect(res.body.balls.map((b: { seq: number }) => b.seq)).toEqual(range(1, 1_200));
-    expect(res.body.balls[0]).toEqual(toBallEvent(LONG.deliveries[0]!, NAMES)); // with the players' names
+    expect(res.body.balls[0]).toEqual({ ...toBallEvent(LONG.deliveries[0]!, NAMES), commentary: null }); // with the players' names, no commentary yet
   });
 
   it("returns only the balls after since", async () => {

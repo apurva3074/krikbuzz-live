@@ -18,7 +18,8 @@ query: `src/modules/matches/matches.catalog.ts`. Errors use the shared shape
 ## `GET /api/matches`
 
 Every match, oldest first (then by id), read in **one** SQL statement
-(`Match LEFT JOIN MatchState` and its two `Team`s): no per-match query.
+(`Match LEFT JOIN MatchState`, its two `Team`s and its latest
+`MatchResult`): no per-match query.
 
 ```json
 {
@@ -27,6 +28,9 @@ Every match, oldest first (then by id), read in **one** SQL statement
       "id": "demo",
       "name": "Krikbuzz Live Demo Match",
       "status": "LIVE",
+      "venue": "Krikbuzz Oval",
+      "format": "T20",
+      "startsAt": null,
       "teams": [
         { "id": "team1", "name": "Coastal Comets", "shortName": "COM", "batting": true },
         { "id": "team2", "name": "Highland Hawks", "shortName": "HAW", "batting": false }
@@ -37,7 +41,16 @@ Every match, oldest first (then by id), read in **one** SQL statement
       "wickets": 2,
       "legalBalls": 36,
       "runRate": 7,
-      "lastSeq": 39
+      "lastSeq": 39,
+      "latestResult": {
+        "loopNo": 2,
+        "resultType": "WON_BY_WICKETS",
+        "winnerTeamId": "team2",
+        "margin": 4,
+        "summary": "Highland Hawks won by 4 wickets",
+        "team1": { "runs": 118, "wickets": 7, "legalBalls": 60 },
+        "team2": { "runs": 121, "wickets": 6, "legalBalls": 57 }
+      }
     }
   ]
 }
@@ -46,10 +59,12 @@ Every match, oldest first (then by id), read in **one** SQL statement
 | Field | Source |
 |---|---|
 | `id`, `name`, `status` | `Match` (`status`: `UPCOMING`, `LIVE` or `COMPLETED`) |
+| `venue`, `format`, `startsAt` | `Match`. `venue` is `null` when not known; `format` is `T20`, `ODI` or `TEST`; `startsAt` is the scheduled start (ISO 8601) or `null` when not scheduled (the always-live demo match) |
 | `teams` | the match's persisted sides (`Match.team1Id`/`team2Id` joined to `Team`), team 1 first. Each is `{ id, name, shortName, batting }`. A side the match has no team for is left out, never invented: a match without teams has `[]` |
 | `teams[].batting`, `battingTeamId` | the side batting in the **current innings**, from `MatchState.innings`: team 1 bats in odd innings (1, 3, …), team 2 in even ones (the rule the simulator's roster and the schema use). `battingTeamId` is that side's id, or `null` without a `MatchState` or when that side has no team |
 | `innings`, `runs`, `wickets`, `legalBalls`, `lastSeq` | `MatchState`: the persisted live innings state (`lastSeq` = seq of the latest persisted ball, `0` before the first) |
 | `runRate` | derived: `runs × 6 / legalBalls`, rounded to 2 decimals; `0` before the first legal ball |
+| `latestResult` | the `MatchResult` with the highest `loopNo`, or `null` before any has completed. Each loop of the demo match is a whole match, so while a loop is live this is the **previous** loop's result. `resultType` is `WON_BY_RUNS`, `WON_BY_WICKETS` or `TIE`; `winnerTeamId` and `margin` (runs, or wickets in hand) are `null` exactly for a `TIE`; `team1` and `team2` are each side's final innings total (`runs`, `wickets`, `legalBalls`) in that loop |
 
 A match without a `MatchState` row has `null` for `innings`, `runs`,
 `wickets`, `legalBalls`, `runRate`, `lastSeq` and `battingTeamId` (never
@@ -71,8 +86,15 @@ briefly unavailable (the ball itself is never delayed or dropped for a
 name). Names are loaded with one batched, cached query per page, never one
 query per ball.
 
+Each ball in this history also carries `commentary`: its AI commentary line
+(see [ai.md](ai.md)), or `null` when it has none yet. Lines are written a few
+seconds after their ball, so a recent ball may still be `null`. They are read
+with one query per page and, like names, are display-only: a failed read
+leaves them `null` instead of failing the history. (The WebSocket's `ball`
+events do not carry it; lines arrive there as separate `commentary` events.)
+
 ```json
-{ "balls": [ { "type": "ball", "matchId": "demo", "seq": 1, "...": "..." } ] }
+{ "balls": [ { "type": "ball", "matchId": "demo", "seq": 1, "...": "...", "commentary": "Driven through the covers for four!" } ] }
 ```
 
 | Input | Result |
@@ -286,7 +308,15 @@ breaks and no other control characters.
 | unknown match | `404 NOT_FOUND` |
 | the match is not `LIVE` | `409 MATCH_NOT_LIVE` |
 | the same user sent the same text in this match within 30 s | `409 DUPLICATE_MESSAGE` |
+| rejected by AI moderation | `422 MESSAGE_REJECTED`; `error.message` is the reason, written for the sender; `error.details.category` (e.g. `harassment`) |
+| moderation could not run in time | `503 MODERATION_UNAVAILABLE` with `Retry-After: 5` (nothing is saved) |
 | more than 5 messages in 10 s or 30 in a minute (per user) | `429 TOO_MANY_REQUESTS` with `Retry-After` |
+
+**AI moderation.** Every message is checked by AI *before* it is saved
+(order: rate limit, moderation, then the send). A rejected message is never
+stored or broadcast and still counts against the rate limit; if moderation is
+unavailable the send fails closed with `503` (and does not count). With
+`AI_PROVIDER=off` messages are not moderated. See [ai.md](ai.md).
 
 **Ordering and delivery.** One READ COMMITTED transaction takes
 `pg_advisory_xact_lock` on the match's chat key (only chat writes of that
@@ -326,3 +356,40 @@ existing socket. It does not move the ball cursor and is not replayed. A
 subscriber that is catching up, or whose send queue is full, does not get it:
 clients keep the highest contiguous `seq` and, on a gap or after every
 (re)connection, fetch `GET …/chat?after=<seq>` (repeating while `hasMore`).
+
+## Ask the Match
+
+### `POST /api/matches/:id/ask`
+
+Authenticated. Body `{ "question": "How many runs do they need?" }`
+(whitespace collapsed, then 3–300 characters, no control characters).
+
+The server's stats service computes the match's facts from persisted data
+(score, overs, run rates, every batter's and bowler's figures, extras, fall of
+wickets, partnership, target and required rate, the latest result). The AI
+only phrases an answer from those facts; then every number in the answer
+(digits and number words) is checked against the fact values and the
+question. An answer that fails the check is never returned. See
+[ai.md](ai.md).
+
+| Condition | Response |
+|---|---|
+| answered | `200 { "answered": true, "answer", "facts": [{ key, label, value }], "asOfSeq" }` (`facts`: the facts the answer used) |
+| the data can't answer it | `200 { "answered": false, "reason": "UNANSWERABLE", "answer": <fixed refusal text>, "asOfSeq" }` |
+| the answer had a number not in the facts | `200 { "answered": false, "reason": "UNVERIFIED", ... }` |
+| the match has no live data yet | `200 { "answered": false, "reason": "NO_DATA", "asOfSeq": null, ... }` |
+| invalid question or match id | `400 VALIDATION_ERROR` |
+| no / invalid / expired token | `401 UNAUTHENTICATED` |
+| unknown match | `404 NOT_FOUND` |
+| more than 5 questions a minute or 30 an hour (per user) | `429 TOO_MANY_REQUESTS` with `Retry-After` |
+| no AI configured, or it did not answer | `503 AI_UNAVAILABLE` with `Retry-After: 5` |
+
+`asOfSeq` is the `MatchState.lastSeq` the facts were computed at.
+
+### WebSocket `commentary` message
+
+`{ "type": "commentary", matchId, ballSeq, text }`: the AI commentary line of
+ball `ballSeq`, sent when it is stored (after the ball's own `ball` event).
+Like `chat`, it goes only to LIVE subscribers, does not move the ball cursor
+and is not replayed: clients recover missed lines from
+`GET /api/matches/:id/balls` (each ball's `commentary`).
