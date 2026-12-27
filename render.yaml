@@ -1,0 +1,36 @@
+# Render Blueprint: the Krickbuzz API (Express + WebSocket + match simulator).
+# The website is deployed separately on Vercel (client/vercel.json).
+services:
+  - type: web
+    name: krikbuzz-api
+    runtime: node
+    rootDir: server
+    plan: free
+    # Dev dependencies (TypeScript, Prisma CLI) are needed to build; migrations
+    # are applied on every deploy (a no-op when there are none).
+    buildCommand: npm ci --include=dev && npm run build && npx prisma migrate deploy
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: NODE_ENV
+        value: production
+      # Render's own proxy appends one X-Forwarded-For entry.
+      - key: WS_TRUSTED_PROXY_HOPS
+        value: "1"
+      # Set these in the Render dashboard (never commit them):
+      - key: DATABASE_URL
+        sync: false
+      - key: DIRECT_DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: WS_ALLOWED_ORIGINS
+        sync: false
+      - key: AI_PROVIDER
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
