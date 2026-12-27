@@ -2,7 +2,15 @@
  * Server -> client WebSocket messages for live matches:
  * - `ball`: one persisted delivery;
  * - `ready`: the match snapshot a fresh connection starts from;
- * - `resumed`: a reconnect's replay is complete.
+ * - `resumed`: a reconnect's replay is complete;
+ * - `chat`: one committed match chat message (its own gap-free per-match
+ *   `message.seq`, independent of ball seqs). Like `leaderboard`, sent only
+ *   to LIVE subscribers, never replayed, never moving the ball cursor;
+ *   clients recover missed messages with GET /api/matches/:id/chat?after=.
+ * - `leaderboard`: the prediction leaderboard after a ball settled
+ *   predictions. Sent only after `ready`/`resumed`, never counted as a
+ *   delivery: it does not move the cursor and is not replayed (clients
+ *   read GET /api/matches/:id/leaderboard when they (re)connect).
  * All are strict Zod schemas: unknown or internal fields (database ids,
  * timestamps) are rejected, and every message is validated before it is sent.
  *
@@ -46,6 +54,8 @@ import { z } from "zod";
 import type { Delivery, InningsState, WicketType } from "../scoring/scoring.types.js";
 import { INT4_MAX } from "../simulator/simulator.innings.js";
 import { ballInOver as expectedBallInOver, deriveExtraType, toBallCreateData } from "../simulator/simulator.mappers.js";
+import type { ChatMessageView } from "../chat/chat.repository.js";
+import type { Leaderboard } from "../predictions/predictions.repository.js";
 import type { MatchSnapshot } from "../simulator/simulator.repository.js";
 
 const count = z.int().min(0).max(INT4_MAX);
@@ -311,4 +321,62 @@ export type ResumedMessage = z.infer<typeof resumedMessageSchema>;
 /** The `resumed` message for a completed replay. Throws a ZodError if invalid. */
 export function toResumedMessage(matchId: string, requestedSince: number, replayedThroughSeq: number): ResumedMessage {
   return resumedMessageSchema.parse({ type: "resumed", matchId, requestedSince, replayedThroughSeq });
+}
+
+/**
+ * The prediction leaderboard of a match, sent to live subscribers after ball
+ * `seq` settled or voided predictions. `asOfSeq` is MatchState.lastSeq in the
+ * same database snapshot as the totals: a client keeps the leaderboard with
+ * the highest asOfSeq (from this message or the REST endpoint) and ignores
+ * older ones. Entries carry only the rank, user id, display name and points.
+ */
+export const leaderboardMessageSchema = z.strictObject({
+  type: z.literal("leaderboard"),
+  matchId: z.string().min(1),
+  seq: z.int().min(1).max(INT4_MAX),
+  asOfSeq: count,
+  entries: z.array(
+    z.strictObject({
+      rank: z.int().min(1),
+      userId: z.string().min(1),
+      name: z.string(),
+      points: count,
+    }),
+  ),
+});
+
+export type LeaderboardMessage = z.infer<typeof leaderboardMessageSchema>;
+
+/** The `leaderboard` message for a leaderboard read after ball `seq`. Throws a ZodError if invalid. */
+export function toLeaderboardMessage(leaderboard: Leaderboard, seq: number): LeaderboardMessage {
+  return leaderboardMessageSchema.parse({
+    type: "leaderboard",
+    matchId: leaderboard.matchId,
+    seq,
+    asOfSeq: leaderboard.asOfSeq,
+    entries: leaderboard.entries.map(({ rank, userId, name, points }) => ({ rank, userId, name, points })),
+  });
+}
+
+/** A chat message as stored and sent: the repository's ChatMessageView, strictly. */
+export const chatMessageViewSchema = z.strictObject({
+  id: z.string().min(1),
+  matchId: z.string().min(1),
+  seq: z.int().min(1).max(INT4_MAX),
+  text: z.string().min(1).max(2_000),
+  createdAt: z.iso.datetime(),
+  user: z.strictObject({ id: z.string().min(1), name: z.string().min(1) }),
+});
+
+export const chatEventSchema = z.strictObject({
+  type: z.literal("chat"),
+  matchId: z.string().min(1),
+  message: chatMessageViewSchema,
+});
+
+export type ChatEvent = z.infer<typeof chatEventSchema>;
+
+/** The `chat` event for a committed message. Throws a ZodError if invalid. */
+export function toChatEvent(message: ChatMessageView): ChatEvent {
+  return chatEventSchema.parse({ type: "chat", matchId: message.matchId, message });
 }

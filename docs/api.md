@@ -9,6 +9,11 @@ query: `src/modules/matches/matches.catalog.ts`. Errors use the shared shape
 | `GET /api/matches` | public |
 | `GET /api/matches/:id/balls?since=<seq>` | public |
 | `POST /api/matches/:id/simulate` | `ADMIN` only |
+| `POST /api/matches/:id/predictions` | authenticated |
+| `GET /api/matches/:id/predictions/me` | authenticated |
+| `GET /api/matches/:id/leaderboard` | public |
+| `GET /api/matches/:id/chat` | public |
+| `POST /api/matches/:id/chat` | authenticated |
 
 ## `GET /api/matches`
 
@@ -174,3 +179,150 @@ to the rows the migration inserts.
   the `Team` rows are missing, creating a **new** demo match halts the
   simulator with `TEAMS_NOT_FOUND` (run `npm run db:seed:teams`). Linking an
   **existing** match only logs a warning and simulation continues.
+
+## Predictions and leaderboard
+
+Module: `src/modules/predictions/`. Migration:
+`20261227090000_add_prediction_settlement`.
+
+A signed-in user predicts the runs (extras included) of one over:
+`0-5`, `6-10` or `11+`. Points: correct bucket 10, neighbouring bucket 3, two
+buckets away 0 (`predictions.scoring.ts`).
+
+### `POST /api/matches/:id/predictions`
+
+Body `{ "innings": 1, "over": 0, "bucket": "6-10" }` (`over` is zero-based,
+like ball events). The loop is always the server's `MatchState.loopNo`; a
+client `loopNo` (or any other field) is ignored.
+
+| Condition | Response |
+|---|---|
+| saved | `201 { prediction }` |
+| invalid body (innings not 1/2, over not an integer ≥ 0, unknown bucket), over beyond the innings' last over, match id over 64 characters | `400 VALIDATION_ERROR` |
+| no / invalid / expired token | `401 UNAUTHENTICATED` |
+| unknown match | `404 NOT_FOUND` |
+| the user already predicted this over (this loop) | `409 PREDICTION_EXISTS` |
+| the over has started (any delivery of it is persisted), or its innings is over | `409 OVER_STARTED` |
+| not open yet (a later innings, the match is not LIVE) | `409 PREDICTION_NOT_OPEN` |
+
+Open: any over of the current innings that has not started; during innings 1
+also over 0 of innings 2.
+
+`prediction` is `{ id, matchId, loopNo, innings, over, bucket, status,
+points, actualRuns, createdAt, settledAt }`; `status` is `PENDING`,
+`SETTLED` or `VOID`.
+
+**Concurrency.** The submission's transaction (READ COMMITTED) first locks the
+match's `MatchState` row with `SELECT … FOR UPDATE` — the row every ball's
+transaction locks with its compare-and-update — and only then reads the loop,
+innings and last started over and inserts. So a submission and the first ball
+of its over are strictly ordered: either the prediction commits first (and the
+ball later settles it) or the ball commits first and the submission sees the
+started over (`409`). Duplicates are serialized by the same lock and stopped by
+the unique key `(userId, matchId, loopNo, innings, over)`
+(`INSERT … ON CONFLICT DO NOTHING`).
+
+### Settlement
+
+In the ball's own transaction (`persistDelivery`), after the Ball insert:
+
+- a ball that ends its over (sixth legal ball) or its innings settles that
+  over's `PENDING` predictions with the over's runs (every delivery of that
+  loop, innings and over: an incomplete over when the innings ended mid-over);
+- a ball that ends its innings voids the `PENDING` predictions for that
+  innings' later overs (`VOID`, 0 points);
+- the same over in a later loop is a different prediction.
+
+A failure rolls back the ball, the state and the settlement together.
+
+### `GET /api/matches/:id/predictions/me`
+
+`200 { matchId, currentLoopNo, predictions }`: the caller's predictions for
+the match, newest over first (at most 50). `401` without a token, `404` for an
+unknown match.
+
+### `GET /api/matches/:id/leaderboard`
+
+Public. `200 { leaderboard: { matchId, asOfSeq, entries } }`, each entry
+`{ rank, userId, name, points }`: total points over every prediction of the
+match (all loops), users with at least one prediction, each once. Highest
+points first; ties share a rank (`1, 1, 3`) and are listed by name, then id.
+At most 50 entries. Never an email, password hash or token. `asOfSeq` is
+`MatchState.lastSeq` read in the same statement: keep the leaderboard with the
+highest value. `404` for an unknown match.
+
+### WebSocket `leaderboard` message
+
+After a ball that settled or voided predictions commits, its transaction's
+`NOTIFY krikbuzz_leaderboard` (sent after the ball's own notification) makes
+each instance read the leaderboard once per match (coalesced, never awaited by
+the listener, so ball delivery is never delayed) and send
+`{ "type": "leaderboard", matchId, seq, asOfSeq, entries }` to its LIVE
+subscribers only. It does not move the cursor and is not replayed; clients read
+the REST leaderboard when they (re)connect. A failed read is logged and
+dropped; it cannot affect the committed ball.
+
+## Match chat
+
+Module: `src/modules/chat/`. Migration: `20261228090000_add_chat_message_seq`.
+Reading is public; sending needs a Bearer token. The sender is always the
+token's user: a `userId`, name or `seq` in the body is ignored.
+
+`ChatMessageView` is `{ id, matchId, seq, text, createdAt, user: { id, name } }`
+— never an email, role or moderation flag. `seq` numbers a match's messages
+1, 2, 3, … with no gaps, in commit order, independently of ball `seq`s.
+
+### `POST /api/matches/:id/chat`
+
+Body `{ "text": "Great shot!" }`. The text is trimmed, `\r\n` becomes `\n`,
+and it must then have 1–500 characters (Unicode code points), at most 5 line
+breaks and no other control characters.
+
+| Condition | Response |
+|---|---|
+| sent | `201 { message }` |
+| invalid text, invalid match id | `400 VALIDATION_ERROR` |
+| no / invalid / expired token | `401 UNAUTHENTICATED` |
+| unknown match | `404 NOT_FOUND` |
+| the match is not `LIVE` | `409 MATCH_NOT_LIVE` |
+| the same user sent the same text in this match within 30 s | `409 DUPLICATE_MESSAGE` |
+| more than 5 messages in 10 s or 30 in a minute (per user) | `429 TOO_MANY_REQUESTS` with `Retry-After` |
+
+**Ordering and delivery.** One READ COMMITTED transaction takes
+`pg_advisory_xact_lock` on the match's chat key (only chat writes of that
+match wait for it — never balls or predictions), checks the match and the
+duplicate rule, assigns `seq = max + 1`, inserts, and sends
+`NOTIFY krikbuzz_chat` with the message. The notification is delivered only
+when the transaction commits, so a message is stored before it is broadcast
+and a rolled-back one is never broadcast. The unique key `(matchId, seq)` is
+the final guard. Rate limits are in memory, per server instance; a send that
+fails with a server error does not count.
+
+### `GET /api/matches/:id/chat`
+
+| Query | Result |
+|---|---|
+| none | the latest `limit` messages |
+| `before=<seq>` | the `limit` messages before it (older) |
+| `after=<seq>` | the `limit` messages after it (newer: recovery after a gap or reconnect) |
+| `limit` | 1–100, default 50 |
+
+`200 { messages, hasMore }`, always ascending `seq`; `hasMore` says whether
+more exist beyond the page (older for latest/`before`, newer for `after`).
+`400` for `before` and `after` together or a malformed number, `404` for an
+unknown match.
+
+**Moderation.** A message is hidden from history and never broadcast when
+`isModerated` is true and `isApproved` false. New messages are stored
+unmoderated, so they are visible. A hidden message leaves a hole in the
+visible `seq`s; clients treat a seq that recovery never returns as hidden.
+
+### WebSocket `chat` message
+
+Each instance's listener receives the `krikbuzz_chat` notification (it
+carries the whole message, so nothing is read back) and the feed sends
+`{ "type": "chat", matchId, message }` to the match's LIVE subscribers on the
+existing socket. It does not move the ball cursor and is not replayed. A
+subscriber that is catching up, or whose send queue is full, does not get it:
+clients keep the highest contiguous `seq` and, on a gap or after every
+(re)connection, fetch `GET …/chat?after=<seq>` (repeating while `hasMore`).

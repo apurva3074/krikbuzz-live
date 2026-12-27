@@ -122,7 +122,8 @@ export const envSchema = z.object({
   WS_MAX_UPGRADES_PER_IP_PER_MINUTE: integerSetting(1, 10_000, 100),
   // Proxies in front of the server that append to X-Forwarded-For. 0 (the
   // default) ignores the header. Set it only when the server is reachable
-  // exclusively through those proxies.
+  // exclusively through those proxies. Also used for the client address of
+  // the failed-login limits.
   WS_TRUSTED_PROXY_HOPS: integerSetting(0, 10, 0),
   // Replay and read-admission limits, per instance (defaults match
   // DEFAULT_FEED_LIMITS). A reconnect always replays every ball after its
@@ -145,14 +146,26 @@ export const envSchema = z.object({
     .string({ error: "is required" })
     .min(32, { error: "must be at least 32 characters" }),
 
+  // Access-token lifetime. The product decision is 24 hours (no refresh
+  // tokens); other values remain possible for tests and operations.
   JWT_EXPIRES_IN: optional(
     z
       .string()
       .regex(/^[1-9]\d*[smhd]$/, {
         error: 'must be a duration such as "15m", "1h" or "7d"',
       })
-      .default("1h"),
+      .default("24h"),
   ),
+
+  // Failed-login limits, per instance (see modules/auth/auth.rate-limit.ts
+  // and docs/authentication.md). Failures are counted per email + client
+  // address, per client address and per email within a fixed window; a
+  // counter at its limit answers 429 until its window ends. The client
+  // address honours WS_TRUSTED_PROXY_HOPS. Signup is not limited this way.
+  LOGIN_MAX_FAILURES_PER_EMAIL_AND_IP: integerSetting(1, 1_000, 5),
+  LOGIN_MAX_FAILURES_PER_IP: integerSetting(1, 100_000, 100),
+  LOGIN_MAX_FAILURES_PER_EMAIL: integerSetting(1, 100_000, 50),
+  LOGIN_FAILURE_WINDOW_SECONDS: integerSetting(10, 86_400, 900),
 
   BCRYPT_ROUNDS: optional(
     z.coerce

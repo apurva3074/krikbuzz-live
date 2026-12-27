@@ -13,7 +13,7 @@ const UNIT_ENV = {
   NODE_ENV: "test",
   DATABASE_URL: "postgresql://unit:unit@127.0.0.1:1/no_database_in_unit_tests",
   JWT_SECRET: "unit-tests-only-not-a-real-secret-0123456789",
-  JWT_EXPIRES_IN: "1h",
+  JWT_EXPIRES_IN: "24h",
   BCRYPT_ROUNDS: "10",
 };
 

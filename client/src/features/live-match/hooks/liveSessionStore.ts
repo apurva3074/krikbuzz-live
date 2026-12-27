@@ -12,6 +12,7 @@
  * returns the same object until something changes.
  */
 import type { Match } from '../../../api/types/match'
+import type { ChatEvent, LeaderboardMessage } from '../live/protocol'
 import type { LiveMatchSessionState } from '../live/session'
 
 /** The parts of LiveMatchSession the store uses. */
@@ -22,7 +23,14 @@ export interface LiveSessionLike {
   retry(): void
   getState(): LiveMatchSessionState
   subscribe(listener: () => void): () => void
+  /** `leaderboard` messages of this session (optional: test doubles may omit it). */
+  subscribeLeaderboard?(listener: (message: LeaderboardMessage) => void): () => void
+  /** `chat` messages of this session (optional: test doubles may omit it). */
+  subscribeChat?(listener: (event: ChatEvent) => void): () => void
 }
+
+export type LeaderboardListener = (message: LeaderboardMessage) => void
+export type ChatListener = (event: ChatEvent) => void
 
 export type LiveSessionFactory = (match: Match) => LiveSessionLike
 
@@ -35,12 +43,16 @@ export interface LiveSessionSnapshot {
 interface OpenSession {
   session: LiveSessionLike
   unsubscribe: () => void
+  unsubscribeLeaderboard: () => void
+  unsubscribeChat: () => void
   snapshot: LiveSessionSnapshot
 }
 
 export class LiveSessionStore {
   private readonly factory: LiveSessionFactory
   private readonly listeners = new Set<() => void>()
+  private readonly leaderboardListeners = new Set<LeaderboardListener>()
+  private readonly chatListeners = new Set<ChatListener>()
   private current: OpenSession | null = null
 
   constructor(factory: LiveSessionFactory) {
@@ -55,6 +67,25 @@ export class LiveSessionStore {
     }
   }
 
+  /**
+   * Leaderboard messages of whichever session is open (bound, stable
+   * identity). Only the open session's messages arrive, with its match id.
+   */
+  readonly subscribeLeaderboard = (listener: LeaderboardListener): (() => void) => {
+    this.leaderboardListeners.add(listener)
+    return () => {
+      this.leaderboardListeners.delete(listener)
+    }
+  }
+
+  /** Chat messages of whichever session is open (bound, stable identity), with its match id only. */
+  readonly subscribeChat = (listener: ChatListener): (() => void) => {
+    this.chatListeners.add(listener)
+    return () => {
+      this.chatListeners.delete(listener)
+    }
+  }
+
   /** For useSyncExternalStore (bound, stable identity): the open session's snapshot, or null. */
   readonly getSnapshot = (): LiveSessionSnapshot | null => this.current?.snapshot ?? null
 
@@ -62,7 +93,13 @@ export class LiveSessionStore {
   open(match: Match): void {
     this.closeCurrent()
     const session = this.factory(match)
-    const entry: OpenSession = { session, unsubscribe: () => {}, snapshot: { matchId: session.matchId, state: session.getState() } }
+    const entry: OpenSession = {
+      session,
+      unsubscribe: () => {},
+      unsubscribeLeaderboard: () => {},
+      unsubscribeChat: () => {},
+      snapshot: { matchId: session.matchId, state: session.getState() },
+    }
     entry.unsubscribe = session.subscribe(() => {
       // A session that is no longer the open one can never update the store.
       if (this.current !== entry) return
@@ -71,6 +108,16 @@ export class LiveSessionStore {
       entry.snapshot = { matchId: session.matchId, state }
       this.emit()
     })
+    entry.unsubscribeLeaderboard =
+      session.subscribeLeaderboard?.((message) => {
+        if (this.current !== entry || message.matchId !== session.matchId) return
+        for (const listener of [...this.leaderboardListeners]) listener(message)
+      }) ?? (() => {})
+    entry.unsubscribeChat =
+      session.subscribeChat?.((event) => {
+        if (this.current !== entry || event.matchId !== session.matchId) return
+        for (const listener of [...this.chatListeners]) listener(event)
+      }) ?? (() => {})
     this.current = entry
     session.start()
     this.emit()
@@ -91,6 +138,8 @@ export class LiveSessionStore {
     if (entry === null) return false
     this.current = null
     entry.unsubscribe()
+    entry.unsubscribeLeaderboard()
+    entry.unsubscribeChat()
     entry.session.dispose()
     return true
   }

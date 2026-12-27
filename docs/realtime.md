@@ -61,7 +61,14 @@ A client *may* send, once, at any time:
 ## Messages from the server
 
 All are JSON text frames: `ready`, `resumed` and `ball` (exact fields in
-`realtime.messages.ts`). Every ball has a unique, gap-free `seq` per match
+`realtime.messages.ts`), plus, once the connection is live, `leaderboard` (the
+prediction leaderboard after a settlement — see docs/api.md "Predictions and
+leaderboard") and `chat` (one committed chat message with its own gap-free
+per-match `message.seq` — see docs/api.md "Match chat"). Neither is a
+delivery: they do not move the ball cursor and are not replayed; clients
+recover them over REST after reconnecting. Clients still send nothing but
+the optional `auth` message: chat messages are sent with
+`POST /api/matches/:id/chat`. Every ball has a unique, gap-free `seq` per match
 that never resets across innings or loops. The client's **cursor** is the
 `seq` of the last ball it applied.
 

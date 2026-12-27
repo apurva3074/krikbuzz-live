@@ -6,12 +6,15 @@ import {
   readTestHostPolicy,
   type TestHostPolicy,
   UnsafeTestDatabaseError,
+  INTENDED_TEST_DATABASE,
+  KNOWN_PROTECTED_DATABASE_HOSTS,
 } from "../support/test-db-guard.js";
 
 // Separate Neon branches: each branch's compute has its own endpoint hostname.
-const TEST_HOST = "ep-test-111.ap-southeast-1.aws.neon.tech";
-const DEV_HOST = "ep-dev-222.ap-southeast-1.aws.neon.tech";
-const PROD_HOST = "ep-prod-333.ap-southeast-1.aws.neon.tech";
+// The real Krickbuzz endpoints (hostnames only): the guard pins them in code.
+const TEST_HOST = "ep-muddy-bonus-bigzgpqg.c-5.ap-southeast-1.aws.neon.tech";
+const DEV_HOST = "ep-summer-mountain-bihe5adu.c-5.ap-southeast-1.aws.neon.tech";
+const PROD_HOST = "ep-dark-scene-bs3idfix.c-7.ap-southeast-1.aws.neon.tech";
 const pooled = (host: string) => host.replace(".", "-pooler.");
 
 const DEV_URL = `postgresql://owner:s3cretPass@${pooled(DEV_HOST)}/neondb?sslmode=require`;
@@ -138,6 +141,58 @@ describe("assertSafeTestDatabase", () => {
         expect(message).not.toContain("s3cretPass");
         expect(message).not.toContain("owner:");
         expect(message).not.toMatch(/ep-(test|dev|prod|other)/);
+      }
+    }
+  });
+});
+
+describe("code-pinned Krickbuzz targets (independent of every configured value)", () => {
+  const url = (host: string, database: string) => `postgresql://owner:s3cretPass@${host}/${database}?sslmode=require`;
+  /** A policy that (wrongly) expects `host` and protects nothing relevant. */
+  const misconfigured = (host: string): TestHostPolicy => ({ expectedHost: host, protectedHosts: "ep-unrelated-1.aws.neon.tech" });
+
+  it("pins exactly the TEST endpoint and krikbuzz_test", () => {
+    expect(INTENDED_TEST_DATABASE).toEqual({ host: TEST_HOST, database: "krikbuzz_test" });
+    expect(Object.values(KNOWN_PROTECTED_DATABASE_HOSTS).sort()).toEqual([DEV_HOST, PROD_HOST].sort());
+  });
+
+  it("accepts TEST, pooled and direct", () => {
+    for (const host of [pooled(TEST_HOST), TEST_HOST]) {
+      expect(assertSafeTestDatabase(url(host, "krikbuzz_test"), [], POLICY)).toEqual({ host: TEST_HOST, database: "krikbuzz_test" });
+    }
+  });
+
+  it.each([
+    ["DEVELOPMENT pooled", pooled(DEV_HOST), "krikbuzz_test"],
+    ["DEVELOPMENT direct", DEV_HOST, "krikbuzz_test"],
+    ["LIVE pooled", pooled(PROD_HOST), "neondb_test"],
+    ["LIVE direct", PROD_HOST, "neondb_test"],
+  ])("rejects %s even when the configuration expects it and does not protect it", (_label, host, database) => {
+    expect(() => assertSafeTestDatabase(url(host, database), [], misconfigured(host))).toThrow(
+      /protected Krickbuzz database \(development or live\)/,
+    );
+  });
+
+  it("rejects LIVE's own database name and DEVELOPMENT's look-alike name", () => {
+    expect(() => assertSafeTestDatabase(url(PROD_HOST, "neondb"), [], misconfigured(PROD_HOST))).toThrow(UnsafeTestDatabaseError);
+    expect(() => assertSafeTestDatabase(url(DEV_HOST, "krikbuzz_test"), [], POLICY)).toThrow(UnsafeTestDatabaseError);
+  });
+
+  it("rejects any other database on the TEST host, and any other host the configuration might allow", () => {
+    expect(() => assertSafeTestDatabase(url(TEST_HOST, "other_test"), [], POLICY)).toThrow(/not the intended Krickbuzz test database/);
+    const stray = "ep-stray-777.c-5.ap-southeast-1.aws.neon.tech";
+    expect(() => assertSafeTestDatabase(url(stray, "krikbuzz_test"), [], misconfigured(stray))).toThrow(/not the intended Krickbuzz test database/);
+  });
+
+  it("names neither hosts nor credentials in these errors", () => {
+    for (const host of [DEV_HOST, PROD_HOST]) {
+      try {
+        assertSafeTestDatabase(url(host, "krikbuzz_test"), [], misconfigured(host));
+      } catch (error) {
+        const message = (error as Error).message;
+        expect(message).not.toContain(host.split(".")[0]);
+        expect(message).not.toContain("s3cretPass");
+        expect(message).not.toContain("owner");
       }
     }
   });

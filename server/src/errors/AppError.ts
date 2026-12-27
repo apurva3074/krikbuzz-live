@@ -15,6 +15,12 @@ export type ErrorCode =
   | "MATCH_NOT_SIMULATED"
   | "SERVICE_UNAVAILABLE"
   | "SIMULATOR_UNAVAILABLE"
+  | "TOO_MANY_REQUESTS"
+  | "PREDICTION_EXISTS"
+  | "OVER_STARTED"
+  | "PREDICTION_NOT_OPEN"
+  | "MATCH_NOT_LIVE"
+  | "DUPLICATE_MESSAGE"
   | "INTERNAL_ERROR";
 
 /** Shape of every error response body: `{ error: { code, message, details? } }`. */

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useEffectEvent, useState, useSyncExternalStore } from 'react'
 import type { Match } from '../../../api/types/match'
 import { LiveMatchSession } from '../live/session'
-import { LiveSessionStore, type LiveSessionFactory, type LiveSessionSnapshot } from './liveSessionStore'
+import { type ChatListener, type LeaderboardListener, LiveSessionStore, type LiveSessionFactory, type LiveSessionSnapshot } from './liveSessionStore'
 
 /** The production session: the configured WebSocket base URL and the real history API. */
 export const createLiveMatchSession: LiveSessionFactory = (match) => new LiveMatchSession({ match })
@@ -11,6 +11,10 @@ export interface UseLiveMatchSession {
   snapshot: LiveSessionSnapshot | null
   /** Reconnect after the session stopped (retries exhausted, match not found, protocol error). */
   retry: () => void
+  /** `leaderboard` messages of the open session (stable identity). */
+  subscribeLeaderboard: (listener: LeaderboardListener) => () => void
+  /** `chat` messages of the open session (stable identity). */
+  subscribeChat: (listener: ChatListener) => () => void
 }
 
 /**
@@ -39,5 +43,5 @@ export function useLiveMatchSession(match: Match | null, factory: LiveSessionFac
   const retry = useCallback(() => store.retry(), [store])
   // Never show another match's state (e.g. in the render between a switch and its effect).
   const visible = snapshot !== null && snapshot.matchId === matchId ? snapshot : null
-  return { snapshot: visible, retry }
+  return { snapshot: visible, retry, subscribeLeaderboard: store.subscribeLeaderboard, subscribeChat: store.subscribeChat }
 }

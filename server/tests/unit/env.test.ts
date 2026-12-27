@@ -25,8 +25,12 @@ describe("parseEnv", () => {
       PORT: 4000,
       DATABASE_URL: DB_URL,
       JWT_SECRET: SECRET,
-      JWT_EXPIRES_IN: "1h",
+      JWT_EXPIRES_IN: "24h",
       BCRYPT_ROUNDS: 12,
+      LOGIN_MAX_FAILURES_PER_EMAIL_AND_IP: 5,
+      LOGIN_MAX_FAILURES_PER_IP: 100,
+      LOGIN_MAX_FAILURES_PER_EMAIL: 50,
+      LOGIN_FAILURE_WINDOW_SECONDS: 900,
       WS_MAX_CONNECTIONS: 1000,
       WS_MAX_UNAUTHENTICATED: 1000,
       WS_MAX_CONNECTIONS_PER_USER: 5,
@@ -46,7 +50,20 @@ describe("parseEnv", () => {
 
   it("treats empty strings as unset so defaults apply", () => {
     const env = parseEnv({ ...valid, PORT: "", JWT_EXPIRES_IN: "", BCRYPT_ROUNDS: "", NODE_ENV: "" });
-    expect(env).toMatchObject({ PORT: 4000, JWT_EXPIRES_IN: "1h", BCRYPT_ROUNDS: 12, NODE_ENV: "development" });
+    expect(env).toMatchObject({ PORT: 4000, JWT_EXPIRES_IN: "24h", BCRYPT_ROUNDS: 12, NODE_ENV: "development" });
+  });
+
+  it.each(["LOGIN_MAX_FAILURES_PER_EMAIL_AND_IP", "LOGIN_MAX_FAILURES_PER_IP", "LOGIN_MAX_FAILURES_PER_EMAIL"])(
+    "accepts and range-checks %s",
+    (key) => {
+      expect(parseEnv({ ...valid, [key]: "7" })).toMatchObject({ [key]: 7 });
+      expect(issuesFor({ ...valid, [key]: "0" })[0]).toMatch(new RegExp(`^${key} must be between 1 and`));
+    },
+  );
+
+  it("range-checks LOGIN_FAILURE_WINDOW_SECONDS", () => {
+    expect(parseEnv({ ...valid, LOGIN_FAILURE_WINDOW_SECONDS: "60" })).toMatchObject({ LOGIN_FAILURE_WINDOW_SECONDS: 60 });
+    expect(issuesFor({ ...valid, LOGIN_FAILURE_WINDOW_SECONDS: "5" })[0]).toBe("LOGIN_FAILURE_WINDOW_SECONDS must be between 10 and 86400");
   });
 
   it("coerces numeric strings and accepts explicit values", () => {

@@ -4,10 +4,14 @@
  * docs/realtime.md).
  *
  * `ws(s)://<host>/ws?matchId=<id>[&since=<seq>]`. The connection is
- * anonymous and the client sends nothing. The server sends three JSON text
- * messages, `ready`, `ball` and `resumed`; there are no application-level
- * heartbeat or error messages (the server's pings are WebSocket control
- * frames, answered by the browser) and errors arrive as close codes.
+ * anonymous and the client sends nothing. The server sends JSON text
+ * messages: `ready`, `ball` and `resumed`, and, once the connection is
+ * announced, `leaderboard` (the prediction leaderboard after a settlement)
+ * and `chat` (one committed chat message with its own per-match `seq`).
+ * Neither is a delivery: they never move the ball cursor. There are no
+ * application-level heartbeat or error messages (the server's pings are
+ * WebSocket control frames, answered by the browser) and errors arrive as
+ * close codes.
  */
 import { parseBallEvent } from '../../../api/matches.parse'
 import type { BallEvent } from '../../../api/types/ball'
@@ -53,7 +57,45 @@ export interface ResumedMessage {
   replayedThroughSeq: number
 }
 
-export type ServerMessage = ReadyMessage | ResumedMessage | BallEvent
+export interface LeaderboardEntry {
+  rank: number
+  userId: string
+  name: string
+  points: number
+}
+
+/**
+ * The prediction leaderboard after ball `seq` settled predictions.
+ * `asOfSeq` orders leaderboards: keep the one with the highest (this message
+ * or GET /api/matches/:id/leaderboard).
+ */
+export interface LeaderboardMessage {
+  type: 'leaderboard'
+  matchId: string
+  seq: number
+  asOfSeq: number
+  entries: LeaderboardEntry[]
+}
+
+/** A match chat message (GET /api/matches/:id/chat and the `chat` event). */
+export interface ChatMessageView {
+  id: string
+  matchId: string
+  /** Per match, 1, 2, 3, ... in commit order; independent of ball seqs. */
+  seq: number
+  text: string
+  createdAt: string
+  user: { id: string; name: string }
+}
+
+/** One committed chat message. Missed ones are recovered over REST (`?after=`). */
+export interface ChatEvent {
+  type: 'chat'
+  matchId: string
+  message: ChatMessageView
+}
+
+export type ServerMessage = ReadyMessage | ResumedMessage | BallEvent | LeaderboardMessage | ChatEvent
 
 /**
  * - binary-frame / malformed-json: the content is unknown (it may have been a ball).
@@ -139,6 +181,61 @@ export function parseResumedMessage(value: unknown, path = 'resumed'): ResumedMe
   return message
 }
 
+export function parseLeaderboardEntries(value: unknown, path: string): LeaderboardEntry[] {
+  return readArray(value, path).map((item, i) => {
+    const p = `${path}[${i}]`
+    const record = readRecord(item, p)
+    return {
+      rank: readInt(field(record, 'rank', p), `${p}.rank`, 1),
+      userId: readId(field(record, 'userId', p), `${p}.userId`),
+      name: readString(field(record, 'name', p), `${p}.name`),
+      points: readCount(field(record, 'points', p), `${p}.points`),
+    }
+  })
+}
+
+export function parseLeaderboardMessage(value: unknown, path = 'leaderboard'): LeaderboardMessage {
+  const record = readRecord(value, path)
+  const get = (key: string) => field(record, key, path)
+  return {
+    type: readOneOf(get('type'), `${path}.type`, ['leaderboard'] as const),
+    matchId: readId(get('matchId'), `${path}.matchId`),
+    seq: readInt(get('seq'), `${path}.seq`, 1),
+    asOfSeq: readCount(get('asOfSeq'), `${path}.asOfSeq`),
+    entries: parseLeaderboardEntries(get('entries'), `${path}.entries`),
+  }
+}
+
+export function parseChatMessageView(value: unknown, path = 'message'): ChatMessageView {
+  const record = readRecord(value, path)
+  const get = (key: string) => field(record, key, path)
+  const user = readRecord(get('user'), `${path}.user`)
+  const createdAt = readString(get('createdAt'), `${path}.createdAt`, { nonEmpty: true })
+  if (Number.isNaN(Date.parse(createdAt))) invalid(`${path}.createdAt`, 'must be a date')
+  return {
+    id: readId(get('id'), `${path}.id`),
+    matchId: readId(get('matchId'), `${path}.matchId`),
+    seq: readInt(get('seq'), `${path}.seq`, 1),
+    text: readString(get('text'), `${path}.text`, { nonEmpty: true }),
+    createdAt,
+    user: {
+      id: readId(field(user, 'id', `${path}.user`), `${path}.user.id`),
+      name: readId(field(user, 'name', `${path}.user`), `${path}.user.name`),
+    },
+  }
+}
+
+export function parseChatEvent(value: unknown, path = 'chat'): ChatEvent {
+  const record = readRecord(value, path)
+  const event: ChatEvent = {
+    type: readOneOf(field(record, 'type', path), `${path}.type`, ['chat'] as const),
+    matchId: readId(field(record, 'matchId', path), `${path}.matchId`),
+    message: parseChatMessageView(field(record, 'message', path), `${path}.message`),
+  }
+  if (event.message.matchId !== event.matchId) invalid(`${path}.message.matchId`, 'must equal matchId')
+  return event
+}
+
 /** Decodes and validates one WebSocket message's data. Never throws. */
 export function parseServerMessage(data: unknown): ParsedServerMessage {
   if (typeof data !== 'string') {
@@ -155,6 +252,8 @@ export function parseServerMessage(data: unknown): ParsedServerMessage {
     if (type === 'ball') return { ok: true, message: parseBallEvent(decoded, 'ball') }
     if (type === 'ready') return { ok: true, message: parseReadyMessage(decoded) }
     if (type === 'resumed') return { ok: true, message: parseResumedMessage(decoded) }
+    if (type === 'leaderboard') return { ok: true, message: parseLeaderboardMessage(decoded) }
+    if (type === 'chat') return { ok: true, message: parseChatEvent(decoded) }
   } catch (error) {
     const invalid: ProtocolError = { kind: 'invalid-message', message: error instanceof Error ? error.message : String(error), messageType: type as string }
     const seq = (decoded as { seq?: unknown }).seq

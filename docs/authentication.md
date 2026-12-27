@@ -13,14 +13,57 @@ Server: `server/`. All commands below are run from the `server/` directory.
 | `GET /api/health` | public | `200 { status: "ok" }` |
 
 `user` is always exactly `{ id, name, email, role, createdAt }`. Tokens are
-HS256 JWTs valid for `JWT_EXPIRES_IN` (default `1h`) and carry only the user
-id. The role is read from the database on every request, so role changes take
+HS256 JWTs valid for `JWT_EXPIRES_IN` (default `24h`, the product decision)
+and carry only the user id. The role is read from the database on every request, so role changes take
 effect immediately, even for tokens issued earlier.
 
 Errors use `{ "error": { "code", "message", "details"? } }`:
 `401 UNAUTHENTICATED` (no / invalid / expired token), `401 INVALID_CREDENTIALS`
 (login), `403 FORBIDDEN` (authenticated, wrong role), `409 EMAIL_IN_USE`,
-`400 VALIDATION_ERROR` / `INVALID_JSON`, `500 INTERNAL_ERROR`.
+`429 TOO_MANY_REQUESTS` (login, with `Retry-After`), `400 VALIDATION_ERROR` /
+`INVALID_JSON`, `500 INTERNAL_ERROR`.
+
+## Failed-login rate limiting
+
+`POST /api/auth/login` counts attempts that did not succeed in three
+fixed-window counters, in memory, per server instance
+(`src/modules/auth/auth.rate-limit.ts`):
+
+| Counter | Setting | Default |
+|---|---|---|
+| email + client address | `LOGIN_MAX_FAILURES_PER_EMAIL_AND_IP` | 5 |
+| client address (any email) | `LOGIN_MAX_FAILURES_PER_IP` | 100 |
+| email (any address) | `LOGIN_MAX_FAILURES_PER_EMAIL` | 50 |
+| window | `LOGIN_FAILURE_WINDOW_SECONDS` | 900 |
+
+- A counter at its limit answers `429 TOO_MANY_REQUESTS` with `Retry-After`
+  (seconds until its window ends) — also for the right password — before any
+  database read, identically for registered and unknown emails.
+- Every attempt is reserved before the password check, so concurrent requests
+  cannot exceed a limit. A wrong password keeps it; a validation error (400)
+  or a server error does not count.
+- A successful login clears the email + address and email counters. It does
+  not reset the address counter, so a valid account cannot be used to launder
+  failed attempts against others.
+- The client address is the one the WebSocket limits use
+  (`realtime.client-address.ts`): the socket peer, or the `X-Forwarded-For`
+  entry chosen by `WS_TRUSTED_PROXY_HOPS`. IPv6 is grouped by /64.
+- Signup has no per-address limit (by decision).
+- Limitations: counters are per instance and lost on restart; with N
+  instances a client gets up to N × the limits. Memory is bounded (at most
+  100 000 counters; the oldest are dropped first).
+
+## Frontend
+
+The client keeps the access token in `localStorage` (`krickbuzz.accessToken`)
+and sends it as `Authorization: Bearer` on every API request
+(`client/src/api/client.ts`). There are no refresh tokens: after 24 hours (or
+any `401` for a request that carried the token) the token is removed and the
+user logs in again. Logout only removes the token. On startup a stored token
+is checked with `GET /api/auth/me`; a `401` removes it, while a network or
+server error keeps it and offers a retry. Live match viewing (REST and the
+WebSocket) never requires an account, and logging in or out never restarts the
+live WebSocket session.
 
 New accounts are always `FAN`: signup never writes the `role` column, so
 the database default (`'FAN'`, set in the init migration) assigns it, and a
@@ -152,11 +195,13 @@ in the database (see limitations).
 
 ## Known limitations / deferred security work
 
-1. **No rate limiting / brute-force protection** on signup and login
-   (`TODO(security)` in `auth.routes.ts`). Required before deployment.
+1. **Login rate limiting is per instance and in memory** (see above); signup
+   is deliberately not limited per address.
 2. **No token revocation.** A stolen token remains valid until it expires
-   (≤ 1h); deleting the user or changing their role takes effect immediately,
-   but logout is client-side only. No refresh tokens.
+   (≤ 24h); deleting the user or changing their role takes effect immediately,
+   but logout is client-side only. No refresh tokens. The token lives in
+   `localStorage`, readable by any script on the page (an XSS would expose
+   it) — the accepted trade-off of the chosen architecture.
 3. **Signup reveals whether an email is registered** (`409 EMAIL_IN_USE`) —
    an accepted trade-off. Login does not reveal it (identical 401 and timing).
 4. **Email uniqueness relies on application lower-casing.** The database

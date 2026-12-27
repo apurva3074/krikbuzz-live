@@ -40,7 +40,7 @@ describe("POST /api/auth/login — success", () => {
     expect(Object.keys(res.body).sort()).toEqual(["token", "user"]);
     const claims = verifyAccessToken(res.body.token);
     expect(claims.sub).toBe(registered.id);
-    expect(claims.exp - claims.iat).toBe(3600);
+    expect(claims.exp - claims.iat).toBe(24 * 3600);
   });
 
   it("returns exactly the five public user fields, matching the stored user", async () => {

@@ -54,7 +54,7 @@ import {
   type ProtocolErrorDisposition,
   type WebSocketFactory,
 } from './connection'
-import type { ProtocolError, ReadyMessage, ServerMessage } from './protocol'
+import type { ChatEvent, LeaderboardMessage, ProtocolError, ReadyMessage, ServerMessage } from './protocol'
 
 export type FetchHistory = (matchId: string, options: { since: number; signal: AbortSignal }) => Promise<BallEvent[]>
 
@@ -166,6 +166,8 @@ export class LiveMatchSession {
   private readonly recoveryPolicy: BackoffPolicy
   private readonly connection: LiveConnection
   private readonly listeners = new Set<() => void>()
+  private readonly leaderboardListeners = new Set<(message: LeaderboardMessage) => void>()
+  private readonly chatListeners = new Set<(event: ChatEvent) => void>()
 
   private state: LiveMatchSessionState
   private started = false
@@ -225,6 +227,22 @@ export class LiveMatchSession {
   }
 
   /**
+   * Called for every `leaderboard` message (until dispose). Leaderboards are
+   * not match state: they never pass through the reducer, change the cursor
+   * or notify state subscribers.
+   */
+  subscribeLeaderboard(listener: (message: LeaderboardMessage) => void): () => void {
+    this.leaderboardListeners.add(listener)
+    return () => this.leaderboardListeners.delete(listener)
+  }
+
+  /** Called for every `chat` message (until dispose); like leaderboards, never match state. */
+  subscribeChat(listener: (event: ChatEvent) => void): () => void {
+    this.chatListeners.add(listener)
+    return () => this.chatListeners.delete(listener)
+  }
+
+  /**
    * Connects on the next microtask, so a start immediately followed by
    * dispose (React StrictMode's effect re-run) opens no socket at all.
    */
@@ -257,6 +275,8 @@ export class LiveMatchSession {
     this.hydration = null
     this.cancelRecoveryWork()
     this.listeners.clear()
+    this.leaderboardListeners.clear()
+    this.chatListeners.clear()
   }
 
   // -------------------------------------------------------------------------
@@ -324,6 +344,12 @@ export class LiveMatchSession {
   private handleMessage(message: ServerMessage): void {
     if (this.disposed || this.terminal) return
     switch (message.type) {
+      case 'leaderboard':
+        for (const listener of [...this.leaderboardListeners]) listener(message)
+        return
+      case 'chat':
+        for (const listener of [...this.chatListeners]) listener(message)
+        return
       case 'ready':
         this.handleReady(message)
         return

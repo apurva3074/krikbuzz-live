@@ -109,6 +109,26 @@ export interface HttpClientOptions {
   baseUrl: string
   /** Defaults to the global fetch, looked up on each call. */
   fetch?: typeof fetch
+  /**
+   * The access token to send, read on every request; null (or no provider)
+   * sends no Authorization header, exactly as before. A caller-supplied
+   * Authorization header always wins and is never replaced.
+   */
+  getToken?: () => string | null
+  /**
+   * Called when a request that carried the provider's token is answered
+   * 401, with the response's error code (`UNAUTHENTICATED` means the token
+   * is expired or no longer valid; `INVALID_CREDENTIALS` is a wrong password
+   * and says nothing about the token). Nothing is retried (there are no
+   * refresh tokens); the request still rejects with its ApiError.
+   */
+  onUnauthorized?: (token: string, code: string | null) => void
+}
+
+function hasHeader(headers: Readonly<Record<string, string>> | undefined, name: string): boolean {
+  if (headers === undefined) return false
+  const lower = name.toLowerCase()
+  return Object.keys(headers).some((key) => key.toLowerCase() === lower)
 }
 
 export function createHttpClient(options: HttpClientOptions): HttpClient {
@@ -135,6 +155,8 @@ export function createHttpClient(options: HttpClientOptions): HttpClient {
 
     if (signal?.aborted) throw abortedError(signal, undefined)
 
+    const token = hasHeader(headers, 'Authorization') ? null : (options.getToken?.() ?? null)
+
     let response: Response
     try {
       response = await doFetch(`${baseUrl}${path}`, {
@@ -142,6 +164,7 @@ export function createHttpClient(options: HttpClientOptions): HttpClient {
         headers: {
           Accept: 'application/json',
           ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+          ...(token === null ? {} : { Authorization: `Bearer ${token}` }),
           ...headers,
         },
         body: body === undefined ? undefined : JSON.stringify(body),
@@ -177,6 +200,7 @@ export function createHttpClient(options: HttpClientOptions): HttpClient {
 
     if (!response.ok) {
       const errorBody = readErrorBody(tryParseJson(text))
+      if (status === 401 && token !== null) options.onUnauthorized?.(token, errorBody?.code ?? null)
       throw new ApiError({
         kind: 'http',
         message: errorBody?.message ?? `Request failed with HTTP ${status} (${label}).`,
