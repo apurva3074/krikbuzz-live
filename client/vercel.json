@@ -3,5 +3,5 @@
   "framework": "vite",
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
-  "rewrites": [{ "source": "/api/:path*", "destination": "https://krikbuzz-live-api-f3ws.onrender.com/api/:path*" }]
+  "rewrites": [{ "source": "/api/:path*", "destination": "https://krikbuzz-live-api-anmo.onrender.com/api/:path*" }]
 }
